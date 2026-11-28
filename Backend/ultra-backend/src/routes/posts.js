@@ -101,6 +101,12 @@ router.post("/", async (req, res) => {
       return res.status(400).json({ error: "Category is required" });
     }
 
+    // Profile verification: City and DOB are mandatory before posting
+    const creator = await queryOne("SELECT city, dob FROM users WHERE id = $1", [req.user.userId]);
+    if (!creator || !creator.city || !creator.city.trim() || !creator.dob || !creator.dob.trim()) {
+      return res.status(403).json({ error: "Please complete your profile (City and Birthday) before posting." });
+    }
+
     // Delete expired posts physically from the database before checking cooldown
     await query("DELETE FROM posts WHERE expiry_at <= NOW()");
 

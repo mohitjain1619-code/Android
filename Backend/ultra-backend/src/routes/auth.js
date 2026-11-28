@@ -165,17 +165,18 @@ router.post("/google", async (req, res) => {
       const safeSexPref = 'Straight';
 
       user = await queryOne(
-        `INSERT INTO users (google_id, email, name, photo_url, custom_id, has_free_trial, country, city, gender, dob, sex_preference)
-         VALUES ($1, $2, $3, $4, $5, true, $6, $7, $8, $9, $10)
+        `INSERT INTO users (google_id, email, name, photo_url, custom_id, has_free_trial, country, city, gender, dob, sex_preference, avatar)
+         VALUES ($1, $2, $3, $4, $5, true, $6, $7, $8, $9, $10, $11)
          ON CONFLICT (email) DO UPDATE SET 
             google_id = EXCLUDED.google_id, 
             country = COALESCE(users.country, EXCLUDED.country),
             city = COALESCE(users.city, EXCLUDED.city),
             gender = COALESCE(NULLIF(users.gender, ''), EXCLUDED.gender),
             dob = COALESCE(NULLIF(users.dob, ''), EXCLUDED.dob),
-            sex_preference = COALESCE(NULLIF(users.sex_preference, ''), EXCLUDED.sex_preference)
+            sex_preference = COALESCE(NULLIF(users.sex_preference, ''), EXCLUDED.sex_preference),
+            avatar = COALESCE(NULLIF(users.avatar, ''), EXCLUDED.avatar)
          RETURNING *`,
-        [googleId, email, name, photoUrl, googleId.substring(0, 8), safeCountry, safeCity, safeGender, safeDob, safeSexPref]
+        [googleId, email, name, photoUrl, googleId.substring(0, 8), safeCountry, safeCity, safeGender, safeDob, safeSexPref, 'av1']
       );
       console.log(`✅ New user created: ${user.id} (${email}) | Country: ${user.country || 'Not Set'} | City: ${user.city || 'Not Set'}`);
     }

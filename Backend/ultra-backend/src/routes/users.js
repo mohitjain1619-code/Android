@@ -193,7 +193,11 @@ router.put("/me", async (req, res) => {
 
     // If sex preference or gender was updated, schedule / update matching welcome DM
     if (updates.sex_preference || updates.gender) {
-      botEngagementService.scheduleWelcomeDM(user.id, req.app.get("io"), req.app.get("redisModule"));
+      try {
+        botEngagementService.scheduleWelcomeDM(user.id, req.app.get("io"), req.app.get("redisModule"));
+      } catch (dmErr) {
+        console.error("Welcome DM error in updateMe:", dmErr);
+      }
     }
 
     return res.json({ ok: true, user: formatUser(user) });
