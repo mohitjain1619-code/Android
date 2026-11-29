@@ -173,10 +173,22 @@ function getAvailableBotVideos(category) {
 // In-memory fallback if Redis is temporarily unreachable
 const inMemorySeenVideos = new Map();
 
+// Ensure persistent PostgreSQL tracking for unseen bot videos across days/months
+query(`
+  CREATE TABLE IF NOT EXISTS user_seen_bot_videos (
+    user_id VARCHAR(100) NOT NULL,
+    category VARCHAR(100) NOT NULL,
+    filename VARCHAR(255) NOT NULL,
+    seen_at TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (user_id, category, filename)
+  )
+`).catch((err) => console.error("Error creating user_seen_bot_videos table:", err));
+
 /**
  * Anti-Repeat Video Selector:
  * Ensures the same user NEVER gets the same video twice in a row.
  * Rotates across the entire pool like an intelligent shuffle deck.
+ * Persistent across Redis, DB, and In-Memory.
  */
 async function getNonRepeatingBotVideo(userId, category) {
   const allVideos = getAvailableBotVideos(category);
@@ -196,6 +208,16 @@ async function getNonRepeatingBotVideo(userId, category) {
     seenFilenames = inMemorySeenVideos.get(`${userId}:${category}`) || [];
   }
 
+  // Also query persistent PostgreSQL so server cold-starts or sleep cycles never forget watched videos
+  if (!seenFilenames || seenFilenames.length === 0) {
+    try {
+      const dbRes = await query("SELECT filename FROM user_seen_bot_videos WHERE user_id = $1 AND category = $2", [userId, category]);
+      if (dbRes && dbRes.rows && dbRes.rows.length > 0) {
+        seenFilenames = dbRes.rows.map((r) => r.filename);
+      }
+    } catch (e) { }
+  }
+
   // Filter out videos the user has already seen in this cycle
   const unseenVideos = allVideos.filter((v) => !seenFilenames.includes(v.filename));
 
@@ -211,13 +233,14 @@ async function getNonRepeatingBotVideo(userId, category) {
     const resetPool = poolExceptLast.length > 0 ? poolExceptLast : allVideos;
     chosenVideo = resetPool[Math.floor(Math.random() * resetPool.length)];
 
-    // Reset history
+    // Reset history in Redis, inMemory, and PostgreSQL
     try {
       if (redisModule && redisModule.redis) {
         await redisModule.redis.del(redisKey);
       }
     } catch (e) { }
     inMemorySeenVideos.delete(`${userId}:${category}`);
+    query("DELETE FROM user_seen_bot_videos WHERE user_id = $1 AND category = $2 AND filename != $3", [userId, category, chosenVideo.filename]).catch(() => {});
     seenFilenames = [];
   }
 
@@ -233,6 +256,8 @@ async function getNonRepeatingBotVideo(userId, category) {
   memList.push(chosenVideo.filename);
   if (memList.length > allVideos.length) memList.shift();
   inMemorySeenVideos.set(`${userId}:${category}`, memList);
+
+  query("INSERT INTO user_seen_bot_videos (user_id, category, filename) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [userId, category, chosenVideo.filename]).catch(() => {});
 
   return chosenVideo;
 }

@@ -115,9 +115,11 @@ public class ConnectingActivity extends BaseActivity {
         if (!isWaiting) isWaiting = true;
         matchedPeerId = null;
 
-        if (waitingText != null) {
-            waitingText.setText("Finding a match...");
-        }
+        runOnUiThread(() -> {
+            if (waitingText != null && !isFinishing() && !isDestroyed()) {
+                waitingText.setText("Finding a match...");
+            }
+        });
 
         try {
             if (myUid != null && !myUid.isEmpty()) {
@@ -173,41 +175,118 @@ public class ConnectingActivity extends BaseActivity {
         boolean seekingMale = isGayMale || isStraightGirl;
 
         if (seekingMale) {
-            Log.d(TAG, "🤖 [Client Fallback] User is seeking male -> matching with Kabir Sharma (gay_straightgirls/Video_!.mp4)");
+            String videoName = getNextUnseenBotVideoName("gay_straightgirls", 19);
+            String[] persona = getBotPersona(videoName, true);
+            String botId = persona[0];
+            String botName = persona[1];
+            String botAvatar = persona[2];
+            String botAssetPath = "bot_videos/gay_straightgirls/" + videoName;
+            String botVideoUrl = "https://android-9t8m.onrender.com/uploads/bot_videos/gay_straightgirls/" + videoName;
+
+            Log.d(TAG, "🤖 [Client Fallback] User is seeking male -> matching with " + botName + " (" + videoName + ")");
             isWaiting = false;
             stopQueueHeartbeat();
             cancelClientBotFallback();
 
-            String botId = "bot_kabir_sharma";
-            String botName = "Kabir Sharma";
-            String botAvatar = "av2";
-            String botAssetPath = "bot_videos/gay_straightgirls/Video_!.mp4";
-            String botVideoUrl = "https://android-9t8m.onrender.com/uploads/bot_videos/gay_straightgirls/Video_!.mp4";
-
             startMatchTransitionCountdown(botId, botName, botAvatar, true, botVideoUrl, botAssetPath);
         } else {
             // User is seeking a FEMALE (e.g. Straight Boy or Lesbian Girl)
-            // NEVER connect a straight boy to a male video!
-            // Check if a female video exists in assets (e.g. straight_boys or straightboys_lesbian)
             String femaleAsset = findAvailableFemaleBotVideoAsset();
-            if (femaleAsset != null) {
-                Log.d(TAG, "🤖 [Client Fallback] Female bot video found -> matching with Simran Kaur (" + femaleAsset + ")");
-                isWaiting = false;
-                stopQueueHeartbeat();
-                cancelClientBotFallback();
+            String videoName = (femaleAsset != null) ? femaleAsset : getNextUnseenBotVideoName("gay_straightgirls", 19);
+            String[] persona = getBotPersona(videoName, false);
+            String botId = persona[0];
+            String botName = persona[1];
+            String botAvatar = persona[2];
+            String botAssetPath = (femaleAsset != null) ? femaleAsset : "bot_videos/gay_straightgirls/" + videoName;
+            String botVideoUrl = "https://android-9t8m.onrender.com/uploads/" + (femaleAsset != null ? femaleAsset : "bot_videos/gay_straightgirls/" + videoName);
 
-                String botId = "bot_simran_kaur";
-                String botName = "Simran Kaur";
-                String botAvatar = "av11";
-                String botVideoUrl = "https://android-9t8m.onrender.com/uploads/" + femaleAsset;
+            Log.d(TAG, "🤖 [Client Fallback] Female match -> matching with " + botName + " (" + videoName + ")");
+            isWaiting = false;
+            stopQueueHeartbeat();
+            cancelClientBotFallback();
 
-                startMatchTransitionCountdown(botId, botName, botAvatar, true, botVideoUrl, femaleAsset);
-            } else {
-                Log.d(TAG, "🔍 Straight boy seeking female: gay_straightgirls is boy-only. No female bot video uploaded yet. Continuing search for real female users.");
-                if (waitingText != null) {
-                    waitingText.setText("Finding a real match... Please wait");
+            startMatchTransitionCountdown(botId, botName, botAvatar, true, botVideoUrl, botAssetPath);
+        }
+    }
+
+    /**
+     * Persistent Unseen Bot Video Rotator:
+     * Stores seen video history in SharedPreferences.
+     * Even if user closes app and comes back 7 hours or 3 days later,
+     * they will NEVER see a previously watched video until ALL videos are exhausted.
+     */
+    private String getNextUnseenBotVideoName(String category, int totalVideos) {
+        android.content.SharedPreferences sp = getSharedPreferences("bot_video_history", MODE_PRIVATE);
+        String seenKey = "seen_videos_" + category;
+        String lastKey = "last_video_" + category;
+        java.util.Set<String> seenSet = new java.util.HashSet<>(sp.getStringSet(seenKey, new java.util.HashSet<>()));
+        String lastVideo = sp.getString(lastKey, "");
+
+        java.util.List<String> unseen = new java.util.ArrayList<>();
+        for (int i = 1; i <= totalVideos; i++) {
+            String v = "video_" + i + ".mp4";
+            if (!seenSet.contains(v)) {
+                unseen.add(v);
+            }
+        }
+
+        String chosen;
+        if (!unseen.isEmpty()) {
+            int rand = (int) (Math.random() * unseen.size());
+            chosen = unseen.get(rand);
+            seenSet.add(chosen);
+        } else {
+            // All videos seen in this cycle! Reset cycle, but do not play the last video immediately again
+            seenSet.clear();
+            java.util.List<String> resetPool = new java.util.ArrayList<>();
+            for (int i = 1; i <= totalVideos; i++) {
+                String v = "video_" + i + ".mp4";
+                if (!v.equals(lastVideo)) {
+                    resetPool.add(v);
                 }
             }
+            if (resetPool.isEmpty()) {
+                resetPool.add("video_1.mp4");
+            }
+            chosen = resetPool.get((int) (Math.random() * resetPool.size()));
+            seenSet.add(chosen);
+        }
+
+        sp.edit().putStringSet(seenKey, seenSet).putString(lastKey, chosen).apply();
+        Log.d(TAG, "🎬 [Anti-Repeat] Category: " + category + " | Playing: " + chosen + " | Progress: " + seenSet.size() + "/" + totalVideos);
+        return chosen;
+    }
+
+    private String[] getBotPersona(String videoName, boolean isMale) {
+        int num = 1;
+        try {
+            String clean = videoName.replaceAll("[^0-9]", "");
+            if (!clean.isEmpty()) num = Integer.parseInt(clean);
+        } catch (Exception ignored) {}
+
+        if (isMale) {
+            String[] maleNames = {
+                "Kabir Sharma", "Rohan Verma", "Sameer Khan", "Aryan Malhotra", "Vicky Rathore",
+                "Devansh Joshi", "Aarav Patel", "Vikram Singhania", "Aditya Joshi", "Dev Chauhan",
+                "Yash Mehra", "Karan Kapoor", "Nikhil Saxena", "Arjun Roy", "Manish Tiwari",
+                "Rishi Oberoi", "Harsh Vardhan", "Siddharth Rao", "Varun Dhawan"
+            };
+            int idx = (num - 1) % maleNames.length;
+            String name = maleNames[idx];
+            String avatar = "av" + ((num % 15) + 1);
+            String id = "bot_" + name.toLowerCase().replace(" ", "_") + "_" + num;
+            return new String[]{id, name, avatar};
+        } else {
+            String[] femaleNames = {
+                "Simran Kaur", "Priya Sharma", "Ananya Roy", "Riya Sen", "Tanya Singh",
+                "Meera Kapoor", "Pooja Hegde", "Sneha Patel", "Kavya Nair", "Diya Mirza",
+                "Ishita Dutta", "Tanvi Shah", "Roshni Chopra", "Payal Rajput", "Neha Kakkar"
+            };
+            int idx = (num - 1) % femaleNames.length;
+            String name = femaleNames[idx];
+            String avatar = "av" + (((num + 3) % 15) + 1);
+            String id = "bot_" + name.toLowerCase().replace(" ", "_") + "_" + num;
+            return new String[]{id, name, avatar};
         }
     }
 
@@ -306,7 +385,7 @@ public class ConnectingActivity extends BaseActivity {
     private void setupSocketListeners() {
         removeSocketListeners();
 
-        connectListener = args -> {
+        connectListener = args -> runOnUiThread(() -> {
             Log.d(TAG, "Socket reconnected in ConnectingActivity.");
             try {
                 if (myUid != null && !myUid.isEmpty()) {
@@ -315,11 +394,11 @@ public class ConnectingActivity extends BaseActivity {
                     socket.emit("register-user", regObj);
                 }
             } catch (Exception e) {}
-            if (isWaiting) {
+            if (isWaiting && !isFinishing() && !isDestroyed()) {
                 Log.d(TAG, "Re-emitting join-queue after socket reconnect");
                 joinQueue();
             }
-        };
+        });
         socket.on(Socket.EVENT_CONNECT, connectListener);
 
         limitExceededListener = args -> {
@@ -370,10 +449,12 @@ public class ConnectingActivity extends BaseActivity {
 
     private void startMatchTransitionCountdown(String peerId, String peerName, String peerAvatar, boolean isBotCall, String botVideoUrl, String botAssetPath) {
         cancelCountdown();
-        if (waitingText != null) {
-            String displayName = (peerName != null && !peerName.trim().isEmpty()) ? peerName : "Match";
-            waitingText.setText("Matched with " + displayName + "! Connecting...");
-        }
+        runOnUiThread(() -> {
+            if (waitingText != null && !isFinishing() && !isDestroyed()) {
+                String displayName = (peerName != null && !peerName.trim().isEmpty()) ? peerName : "Match";
+                waitingText.setText("Matched with " + displayName + "! Connecting...");
+            }
+        });
         countdownHandler = new Handler(Looper.getMainLooper());
         countdownRunnable = () -> {
             if (isFinishing() || isDestroyed()) return;
