@@ -1,4 +1,6 @@
 require("dotenv").config();
+const fs = require("fs");
+const path = require("path");
 const crypto = require("crypto");
 
 const express = require("express");
@@ -121,7 +123,6 @@ app.use("/api/stories", storiesRoutes);
 app.use("/api", adsRoutes);
 
 // Optimized Static Media Serving (Stories, verification, profile attachments)
-const path = require("path");
 
 app.use("/uploads/stories", (req, res, next) => {
   const ext = path.extname(req.path);
@@ -278,10 +279,12 @@ app.use("/uploads/bot_videos", (req, res, next) => {
     : ((fs.existsSync(devPath) && fs.statSync(devPath).isFile()) ? devPath : null);
 
   if (fileToSend) {
-    res.setHeader("Content-Type", "video/mp4");
-    res.setHeader("Accept-Ranges", "bytes");
     res.setHeader("Access-Control-Allow-Origin", "*");
-    return res.sendFile(fileToSend);
+    return res.sendFile(path.resolve(fileToSend), (err) => {
+      if (err && !res.headersSent) {
+        next(err);
+      }
+    });
   }
   next();
 });
@@ -630,6 +633,9 @@ io.on("connection", (socket) => {
               let chosen = await getNonRepeatingBotVideo(uid, femaleCategory);
               if (!chosen) {
                 chosen = await getNonRepeatingBotVideo(uid, "straightboys_lesbian");
+              }
+              if (!chosen) {
+                chosen = await getNonRepeatingBotVideo(uid, "gay_straightgirls");
               }
 
               if (chosen) {
