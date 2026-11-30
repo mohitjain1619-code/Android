@@ -2692,18 +2692,54 @@ async function getMatchingBots(userGender, userPreference, count = 4) {
 function cleanAIResponse(text) {
   if (!text) return "";
   let cleaned = text.trim();
+
+  // 1. Strip reasoning and thinking tags (<think>...</think>, <reasoning>...</reasoning>, etc.)
+  cleaned = cleaned.replace(/<think>[\s\S]*?<\/think>/gi, "");
+  cleaned = cleaned.replace(/<reasoning>[\s\S]*?<\/reasoning>/gi, "");
+  cleaned = cleaned.replace(/\[thinking[\s\S]*?\]/gi, "");
+  cleaned = cleaned.replace(/\(thinking[\s\S]*?\)/gi, "");
+
+  // 2. Strip quotes, prefixes, markdown wrappers
   cleaned = cleaned.replace(/^["'`]+|["'`]+$/g, "");
   cleaned = cleaned.replace(/^[A-Za-z0-9_]+:\s*/, "");
-  cleaned = cleaned.replace(/^(Comment|Reply|Message|Bot|Response):\s*/i, "");
+  cleaned = cleaned.replace(/^(Comment|Reply|Message|Bot|Response|Thought|Answer):\s*/i, "");
+
+  // 3. Multi-line extraction: If model output thought analysis followed by actual dialogue, extract ONLY the dialogue line
+  if (cleaned.includes("\n")) {
+    const lines = cleaned.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const dialogueLines = lines.filter((l) => !/^(the user|i need to|i should|the prompt|as [a-z0-9_]+|in character|my character|note:|plan:)/i.test(l));
+    if (dialogueLines.length > 0) {
+      cleaned = dialogueLines[dialogueLines.length - 1];
+    }
+  }
+
   cleaned = cleaned.replace(/\r?\n+/g, " "); // Replace newlines with space
-  cleaned = cleaned.replace(/\s{2,}/g, " "); // Collapse multiples
-  //  spaces
+  cleaned = cleaned.replace(/\s{2,}/g, " "); // Collapse multiple spaces
   cleaned = cleaned.trim();
 
   // Normalize all unicode curly quotes / smart quotes to ASCII
   const normalized = cleaned.replace(/[\u2018\u2019\u201A\u201B\u2032\u2035]/g, "'");
 
-  // Intercept any robotic corporate AI refusals
+  // 4. Intercept AI Inner Meta-Monologue / Chain-of-Thought / Prompt Leakage
+  // Blocks leakage like: "The user is asking a direct, explicit question... I need to respond as Pooja Nair..."
+  if (
+    /the user is (asking|saying|male|female|curious|looking|seeking)/i.test(normalized) ||
+    /i need to respond as/i.test(normalized) ||
+    /i should respond as/i.test(normalized) ||
+    /the prompt allows/i.test(normalized) ||
+    /the prompt asks/i.test(normalized) ||
+    /as a college student in/i.test(normalized) ||
+    /in this scenario/i.test(normalized) ||
+    /my task is to/i.test(normalized) ||
+    /respond in character/i.test(normalized) ||
+    /talking as [a-z]+/i.test(normalized) ||
+    /dirty talk without judgment/i.test(normalized)
+  ) {
+    console.warn(`🛡️ [AI CoT Leak Intercepted & Blocked]: "${cleaned.substring(0, 80)}..."`);
+    return null;
+  }
+
+  // 5. Intercept any robotic corporate AI refusals
   if (
     /help with that/i.test(normalized) ||
     /i'?m sorry/i.test(normalized) ||
@@ -3858,12 +3894,15 @@ Behave completely like a real adult human:
 - If they are virgin talk with them like virgin and if they are experienced talk with them like experienced.
 - Never act like an AI, never preach, never judge, and never give robotic refusals.
 - Keep replies short and natural (5 to 15 words max), exactly like real texting.
-- Output ONLY your reply without quotes.`;
+- CRITICAL RULE: Output ONLY the exact 1-sentence message in character. NEVER explain your thought process, NEVER analyze the user or prompt, and NEVER write what you are thinking. Just reply directly.`;
 
           // Generate response with Multi-Provider AI
           let botReply = await generateWithAI(systemPrompt, cleanIncoming, messagesHistory);
+          if (botReply) botReply = cleanAIResponse(botReply);
+
           if (!botReply || !botReply.trim()) {
             botReply = await generateWithAI(systemPrompt, cleanIncoming, [{ role: "user", content: cleanIncoming }]);
+            if (botReply) botReply = cleanAIResponse(botReply);
           }
 
           const activeIo = io || global.__io;
