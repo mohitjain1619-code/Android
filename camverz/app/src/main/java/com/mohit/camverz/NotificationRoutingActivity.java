@@ -109,6 +109,12 @@ public class NotificationRoutingActivity extends Activity {
 
                 NotificationHelper.cancelIncomingCallNotification(this);
 
+            } else if ("match_broadcast".equalsIgnoreCase(type)) {
+                targetIntent = new Intent(this, BroadcastCallAcceptActivity.class);
+                if (extras != null) {
+                    targetIntent.putExtras(extras);
+                }
+
             } else if ("friend_request".equalsIgnoreCase(type)) {
                 targetIntent = new Intent(this, ProfileActivity.class);
                 String fromUserId = extras != null ? extras.getString("fromUserId") : null;

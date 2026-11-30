@@ -111,7 +111,7 @@ public class CamverzFirebaseMessagingService extends FirebaseMessagingService {
             int priority;
             String category;
 
-            if ("call".equalsIgnoreCase(type)) {
+            if ("call".equalsIgnoreCase(type) || "match_broadcast".equalsIgnoreCase(type)) {
                 channelId = NotificationHelper.CHANNEL_CALLS;
                 priority = NotificationCompat.PRIORITY_MAX;
                 category = NotificationCompat.CATEGORY_CALL;
@@ -144,15 +144,17 @@ public class CamverzFirebaseMessagingService extends FirebaseMessagingService {
                     .setContentIntent(pendingIntent)
                     .setColor(ContextCompat.getColor(this, R.color.accent_primary));
 
-            if ("call".equalsIgnoreCase(type)) {
+            if ("call".equalsIgnoreCase(type) || "match_broadcast".equalsIgnoreCase(type)) {
                 Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
                 if (soundUri != null) {
                     builder.setSound(soundUri);
                 }
                 builder.setVibrate(new long[]{0, 800, 300, 800, 300, 800});
                 builder.setFullScreenIntent(pendingIntent, true);
-                builder.setOngoing(true);
-                CallRingtoneManager.getInstance().startIncomingRinging(this);
+                if ("call".equalsIgnoreCase(type)) {
+                    builder.setOngoing(true);
+                    CallRingtoneManager.getInstance().startIncomingRinging(this);
+                }
             }
 
             // Asynchronously load avatar if provided, otherwise dispatch immediately
@@ -248,6 +250,11 @@ public class CamverzFirebaseMessagingService extends FirebaseMessagingService {
             intent.putExtra("isCaller", false);
             intent.putExtra("isPrivateCall", true);
             intent.putExtra("roomName", room);
+        } else if ("match_broadcast".equalsIgnoreCase(type)) {
+            intent = new Intent(this, BroadcastCallAcceptActivity.class);
+            for (Map.Entry<String, String> entry : data.entrySet()) {
+                intent.putExtra(entry.getKey(), entry.getValue());
+            }
         } else if ("realmeet_request".equalsIgnoreCase(type) || "realmeet_accepted".equalsIgnoreCase(type)) {
             intent = new Intent(this, CommunityNotificationActivity.class);
         } else if ("friend_request".equalsIgnoreCase(type)) {

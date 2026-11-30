@@ -193,6 +193,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Broadcast Call Accept Activity (Handles one-tap answering from match broadcasts) -->
+        <activity
+            android:name=".BroadcastCallAcceptActivity"
+            android:exported="false"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden" />
+
         <!-- Community Chat Activity -->
         <activity
             android:name=".CommunityChatActivity"

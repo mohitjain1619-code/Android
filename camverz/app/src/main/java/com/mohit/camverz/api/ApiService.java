@@ -270,8 +270,11 @@ public interface ApiService {
     Call<JsonObject> getAppVersion();
 
     // ============================================
-    // PUSH NOTIFICATIONS (FCM)
+    // PUSH NOTIFICATIONS (FCM) & MATCH BROADCAST
     // ============================================
     @POST("users/fcm-token")
     Call<JsonObject> updateFcmToken(@Body Map<String, Object> body);
+
+    @POST("calls/broadcast/accept")
+    Call<JsonObject> acceptBroadcastCall(@Body Map<String, Object> body);
 }

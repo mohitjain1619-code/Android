@@ -33,6 +33,7 @@ const realMeetRoutes = require("./src/routes/realmeet");
 const NotificationService = require("./src/services/notificationService");
 const storiesRoutes = require("./src/routes/stories");
 const botEngagementService = require("./src/services/botEngagementService");
+const { requireAuth } = require("./src/middleware/auth");
 
 // Services
 const { startCleanupCron } = require("./src/services/cleanup");
@@ -240,7 +241,7 @@ async function getNonRepeatingBotVideo(userId, category) {
       }
     } catch (e) { }
     inMemorySeenVideos.delete(`${userId}:${category}`);
-    query("DELETE FROM user_seen_bot_videos WHERE user_id = $1 AND category = $2 AND filename != $3", [userId, category, chosenVideo.filename]).catch(() => {});
+    query("DELETE FROM user_seen_bot_videos WHERE user_id = $1 AND category = $2 AND filename != $3", [userId, category, chosenVideo.filename]).catch(() => { });
     seenFilenames = [];
   }
 
@@ -257,7 +258,7 @@ async function getNonRepeatingBotVideo(userId, category) {
   if (memList.length > allVideos.length) memList.shift();
   inMemorySeenVideos.set(`${userId}:${category}`, memList);
 
-  query("INSERT INTO user_seen_bot_videos (user_id, category, filename) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [userId, category, chosenVideo.filename]).catch(() => {});
+  query("INSERT INTO user_seen_bot_videos (user_id, category, filename) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", [userId, category, chosenVideo.filename]).catch(() => { });
 
   return chosenVideo;
 }
@@ -375,6 +376,279 @@ app.get("/api/webrtc/ice", (req, res) => {
 });
 
 // ============================================
+// GLOBAL MATCH BROADCAST & CALL ACCEPT
+// ============================================
+
+/**
+ * Dispatch Push Notification Broadcast to eligible matching users
+ * Respects orientation:
+ * - lesbian: only girls looking for girls
+ * - gay: only boys looking for boys
+ * - straight: opposite gender
+ */
+async function dispatchMatchBroadcast(callerUid, callerGender, category, callerSocketId) {
+  try {
+    const callerUser = await queryOne("SELECT id, name, gender, avatar, sex_preference FROM users WHERE id = $1", [callerUid]);
+    if (!callerUser) return;
+
+    // Cooldown: at most 1 broadcast per caller every 45s to avoid notification spam
+    const cooldownKey = `camverz:bcast_cooldown:${callerUid}`;
+    let inCooldown = false;
+    try {
+      if (redisModule && redisModule.redis) {
+        const cd = await redisModule.redis.get(cooldownKey);
+        if (cd) inCooldown = true;
+      }
+    } catch (e) {}
+    if (inCooldown) {
+      console.log(`⏳ Match broadcast cooldown active for caller ${callerUid}`);
+      return;
+    }
+
+    try {
+      if (redisModule && redisModule.redis) {
+        await redisModule.redis.set(cooldownKey, "1", "EX", 45);
+      }
+    } catch (e) {}
+
+    const broadcastId = `bcast_${callerUid}_${Date.now()}`;
+    const broadcastData = {
+      broadcastId,
+      callerId: callerUid,
+      callerName: callerUser.name || "A Camverz User",
+      callerAvatar: callerUser.avatar || "av1",
+      callerGender: (callerUser.gender || callerGender || "").toLowerCase(),
+      category: category,
+      createdAt: Date.now(),
+      claimedBy: null,
+      callerSocketId,
+    };
+
+    if (redisModule && redisModule.redis) {
+      await redisModule.redis.set(`camverz:match_broadcast:${broadcastId}`, JSON.stringify(broadcastData), "EX", 30);
+      await redisModule.redis.set(`camverz:user_active_bcast:${callerUid}`, broadcastId, "EX", 30);
+    }
+
+    const gen = (callerUser.gender || callerGender || "").toLowerCase();
+    const cat = (category || "").toLowerCase();
+    let sqlCondition = "";
+
+    if (cat === "lesbian" || (gen === "female" && cat === "lesbian")) {
+      // Lesbian caller seeking female
+      sqlCondition = `
+        gender = 'female'
+        AND (sex_preference = 'lesbian' OR sex_preference = 'both' OR sex_preference IS NULL OR sex_preference = '')
+      `;
+    } else if (cat === "gay" || (gen === "male" && cat === "gay")) {
+      // Gay caller seeking male
+      sqlCondition = `
+        gender = 'male'
+        AND (sex_preference = 'gay' OR sex_preference = 'both' OR sex_preference IS NULL OR sex_preference = '')
+      `;
+    } else {
+      // Straight matching: opposite gender
+      if (gen === "male") {
+        sqlCondition = `
+          gender = 'female'
+          AND (sex_preference = 'straight' OR sex_preference IS NULL OR sex_preference = '')
+        `;
+      } else {
+        sqlCondition = `
+          gender = 'male'
+          AND (sex_preference = 'straight' OR sex_preference IS NULL OR sex_preference = '')
+        `;
+      }
+    }
+
+    const sql = `
+      SELECT id, name, gender, verified, fcm_token
+      FROM users
+      WHERE id != $1
+        AND fcm_token IS NOT NULL
+        AND fcm_token != ''
+        AND ${sqlCondition}
+        AND (last_active_at IS NULL OR last_active_at > NOW() - INTERVAL '3 days')
+      ORDER BY last_active_at DESC NULLS LAST
+      LIMIT 100
+    `;
+
+    const candidates = await query(sql, [callerUid]);
+    if (!candidates || !candidates.rows || candidates.rows.length === 0) {
+      console.log(`ℹ️ No eligible candidate devices found for broadcast match (${cat}/${gen})`);
+      return;
+    }
+
+    console.log(`📢 [Match Broadcast] Dispatching to ${candidates.rows.length} candidates for caller ${callerUser.name} (${callerUid})`);
+
+    const callerName = callerUser.name || "A Camverz User";
+
+    for (const candidate of candidates.rows) {
+      let inCall = false;
+      try {
+        if (redisModule && redisModule.redis) {
+          const s = await redisModule.redis.get(`camverz:call_session:${candidate.id}`);
+          if (s) inCall = true;
+        }
+      } catch (e) {}
+      if (inCall) continue;
+
+      const title = `🔴 Live Video Call Waiting!`;
+      const body = `${callerName} is searching right now. Tap to connect instantly!`;
+
+      NotificationService.sendToToken(candidate.fcm_token, candidate.id, {
+        title,
+        body,
+        type: "match_broadcast",
+        channelId: "camverz_calls",
+        highPriority: true,
+        sound: "default",
+        data: {
+          broadcastId,
+          callerId: callerUid,
+          callerName: callerName,
+          callerAvatar: callerUser.avatar || "av1",
+          callerGender: gen,
+          category: cat,
+          targetGender: candidate.gender,
+          targetVerified: candidate.verified ? "true" : "false",
+        },
+      }).catch(() => {});
+    }
+  } catch (err) {
+    console.error("Error in dispatchMatchBroadcast:", err);
+  }
+}
+
+async function cleanupUserBroadcast(callerUid) {
+  try {
+    if (redisModule && redisModule.redis && callerUid) {
+      const bId = await redisModule.redis.get(`camverz:user_active_bcast:${callerUid}`);
+      if (bId) {
+        await redisModule.redis.del(`camverz:match_broadcast:${bId}`);
+        await redisModule.redis.del(`camverz:user_active_bcast:${callerUid}`);
+      }
+    }
+  } catch (e) {}
+}
+
+// Endpoint to accept broadcast call (first-come-first-served with atomic claim lock)
+async function handleBroadcastAccept(req, res) {
+  try {
+    const { broadcastId } = req.body;
+    const winnerId = req.user.userId;
+
+    if (!broadcastId) {
+      return res.status(400).json({ ok: false, error: "missing_broadcast_id" });
+    }
+
+    // 1. Fetch winner details
+    const winnerUser = await queryOne("SELECT id, name, gender, avatar, verified FROM users WHERE id = $1", [winnerId]);
+    if (!winnerUser) {
+      return res.status(404).json({ ok: false, error: "user_not_found" });
+    }
+
+    // 2. Strict Female Verification Rule:
+    // If winner is female and not verified, reject claim and mandate verification!
+    if (winnerUser.gender && winnerUser.gender.toLowerCase() === "female" && !winnerUser.verified) {
+      return res.status(403).json({
+        ok: false,
+        error: "verification_required",
+        message: "Female users must complete profile verification before joining live video calls."
+      });
+    }
+
+    // 3. Redis check & claim
+    if (!redisModule || !redisModule.redis) {
+      return res.status(503).json({ ok: false, error: "redis_unavailable" });
+    }
+
+    const bcastKey = `camverz:match_broadcast:${broadcastId}`;
+    const rawData = await redisModule.redis.get(bcastKey);
+    if (!rawData) {
+      return res.status(410).json({
+        ok: false,
+        error: "expired",
+        message: "This call has already ended or expired."
+      });
+    }
+
+    const broadcast = JSON.parse(rawData);
+    if (broadcast.claimedBy) {
+      return res.status(409).json({
+        ok: false,
+        error: "already_claimed",
+        message: "Someone else connected to this call first!"
+      });
+    }
+
+    if (broadcast.callerId === winnerId) {
+      return res.status(400).json({ ok: false, error: "cannot_claim_self" });
+    }
+
+    // 4. Verify caller is still searching & online
+    const callerId = broadcast.callerId;
+    const callerSocketId = await redisModule.getUserSocket(callerId);
+    const callerSocket = callerSocketId ? io.sockets.sockets.get(callerSocketId) : null;
+
+    if (!callerSocket || !callerSocket.isSearching) {
+      await redisModule.redis.del(bcastKey);
+      return res.status(410).json({
+        ok: false,
+        error: "caller_left",
+        message: "The caller is no longer searching or has left."
+      });
+    }
+
+    // 5. ATOMIC CLAIM LOCK: Mark claimed in Redis
+    broadcast.claimedBy = winnerId;
+    await redisModule.redis.set(bcastKey, JSON.stringify(broadcast), "EX", 15);
+    await redisModule.redis.del(`camverz:user_active_bcast:${callerId}`);
+
+    // 6. Connect them! Cancel caller's bot fallback timer
+    if (callerSocket.botFallbackTimer) {
+      clearTimeout(callerSocket.botFallbackTimer);
+      callerSocket.botFallbackTimer = null;
+    }
+
+    await redisModule.removeFromQueue(callerId);
+    await redisModule.removeFromQueue(winnerId);
+
+    const roomName = callerId.localeCompare(winnerId) < 0
+      ? `${callerId}_${winnerId}`
+      : `${winnerId}_${callerId}`;
+
+    callerSocket.isSearching = false;
+    callerSocket.peerUid = winnerId;
+    callerSocket.currentRoom = roomName;
+
+    console.log(`🎉 [Broadcast Match Success] ${winnerUser.name} (${winnerId}) accepted call from ${broadcast.callerName} (${callerId})`);
+
+    // Notify caller socket
+    callerSocket.emit("match-found", {
+      peerId: winnerId,
+      peerName: winnerUser.name || "A Camverz User",
+      peerAvatar: winnerUser.avatar || "av1",
+      isBotCall: false,
+      room: roomName,
+    });
+
+    return res.json({
+      ok: true,
+      peerId: callerId,
+      peerName: broadcast.callerName,
+      peerAvatar: broadcast.callerAvatar,
+      roomName: roomName,
+    });
+  } catch (err) {
+    console.error("Error in broadcast accept:", err);
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+}
+
+app.post("/api/calls/broadcast/accept", requireAuth, handleBroadcastAccept);
+app.post("/calls/broadcast/accept", requireAuth, handleBroadcastAccept);
+
+// ============================================
 // HTTP SERVER + SOCKET.IO
 // ============================================
 const server = http.createServer(app);
@@ -421,7 +695,7 @@ io.on("connection", (socket) => {
     socket.peerUid = null;
     socket.currentRoom = null;
     await redisModule.setUserOnline(uid, socket.id);
-    query("UPDATE users SET last_active_at = NOW() WHERE id = $1", [uid]).catch(() => {});
+    query("UPDATE users SET last_active_at = NOW() WHERE id = $1", [uid]).catch(() => { });
     console.log("✅ User registered:", uid, "→", socket.id);
 
     // Check for pending incoming private call session (e.g. device just woke up via FCM push)
@@ -567,6 +841,11 @@ io.on("connection", (socket) => {
     } else {
       // No match found, enqueue self
       await redisModule.addToQueue(uid, gender, category);
+
+      // Trigger Instant Push Broadcast to active matching target users
+      dispatchMatchBroadcast(uid, gender, category, socket.id).catch((err) => {
+        console.error("Match broadcast error:", err.message);
+      });
 
       // LEVEL 3: Bot Fallback Timer (PRIORITY ALWAYS TO REAL USERS: search for 7.0 seconds first)
       // IMPORTANT: Do NOT reset the timer if it is already ticking from a previous join-queue / heartbeat!
@@ -730,6 +1009,7 @@ io.on("connection", (socket) => {
       clearTimeout(socket.botFallbackTimer);
       socket.botFallbackTimer = null;
     }
+    cleanupUserBroadcast(uid).catch(() => {});
     const peerUid = socket.peerUid;
     socket.isSearching = false;
     socket.peerUid = null;
@@ -1040,10 +1320,11 @@ io.on("connection", (socket) => {
     }
 
     if (disconnectedUid) {
+      cleanupUserBroadcast(disconnectedUid).catch(() => {});
       try {
         await redisModule.setUserOffline(disconnectedUid);
         await redisModule.removeFromQueue(disconnectedUid);
-        query("UPDATE users SET last_active_at = NOW() WHERE id = $1", [disconnectedUid]).catch(() => {});
+        query("UPDATE users SET last_active_at = NOW() WHERE id = $1", [disconnectedUid]).catch(() => { });
       } catch (err) {
         console.error("Error setting user offline:", err);
       }
