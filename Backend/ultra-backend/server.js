@@ -98,13 +98,36 @@ app.get("/api/app-version", (req, res) => {
 app.get("/health", async (req, res) => {
   const dbOk = await dbHealthCheck();
   const redisOk = await redisHealthCheck();
+  const firebaseOk = NotificationService.isInitialized();
   const status = dbOk && redisOk ? 200 : 503;
   res.status(status).json({
     status: status === 200 ? "healthy" : "degraded",
     postgres: dbOk ? "connected" : "disconnected",
     redis: redisOk ? "connected" : "disconnected",
+    firebase: firebaseOk ? "ready" : "not_initialized",
     uptime: process.uptime(),
   });
+});
+
+app.get("/api/notifications/debug-status", async (req, res) => {
+  try {
+    const firebaseOk = NotificationService.isInitialized();
+    const fcmUsers = await query(`
+      SELECT id, name, gender, sex_preference, 
+             CASE WHEN fcm_token IS NOT NULL AND fcm_token != '' THEN 'HAS_TOKEN' ELSE 'NO_TOKEN' END as fcm_status,
+             last_active_at, updated_at
+      FROM users 
+      WHERE is_bot = false
+      ORDER BY updated_at DESC NULLS LAST 
+      LIMIT 10
+    `);
+    res.json({
+      firebaseInitialized: firebaseOk,
+      recentUsers: fcmUsers.rows,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ============================================

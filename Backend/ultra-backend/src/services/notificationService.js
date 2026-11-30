@@ -64,6 +64,10 @@ initFirebase();
  */
 class NotificationService {
 
+  static isInitialized() {
+    return initFirebase();
+  }
+
   /**
    * Send push notification to a single user by User ID
    * Non-blocking, handles dead token cleanup automatically.
