@@ -198,6 +198,19 @@ public class TokenManager {
         return safeGetString("user_city", "");
     }
 
+    public void saveUserDob(String dob) {
+        try {
+            if (prefs != null) prefs.edit().putString("user_dob", dob).apply();
+        } catch (Throwable t) {
+            recoverPreferences();
+            if (prefs != null) prefs.edit().putString("user_dob", dob).apply();
+        }
+    }
+
+    public String getUserDob() {
+        return safeGetString("user_dob", "");
+    }
+
     public boolean isVerified() {
         return safeGetBoolean(KEY_USER_VERIFIED, false);
     }
@@ -303,13 +316,14 @@ public class TokenManager {
 
     public boolean isOnboardingComplete() {
         try {
-            if (prefs != null && prefs.contains("is_onboarding_complete")) {
-                return safeGetBoolean("is_onboarding_complete", false);
-            }
-        } catch (Throwable ignored) {}
-        String gender = getUserGender();
-        String name = getUserName();
-        return gender != null && !gender.trim().isEmpty() && name != null && !name.trim().isEmpty();
+            boolean isComplete = safeGetBoolean("is_onboarding_complete", false);
+            if (!isComplete) return false;
+            String city = getUserCity();
+            String dob = getUserDob();
+            return city != null && !city.trim().isEmpty() && dob != null && !dob.trim().isEmpty();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     // ============================================

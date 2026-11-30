@@ -177,11 +177,11 @@ class NotificationService {
         android: {
           priority: highPriority ? "high" : "normal",
           notification: {
-            channelId: channelId,
+            channelId: (channelId === "camverz_calls" || type === "call" || type === "match_broadcast") ? "camverz_calls_v2" : channelId,
             sound: sound,
             defaultSound: sound === "default",
             defaultVibrateTimings: true,
-            icon: "ic_notification_bell",
+            icon: "ic_notification_camverz",
             color: "#6366F1",
             clickAction: "OPEN_CAMVERZ_NOTIFICATION",
           },

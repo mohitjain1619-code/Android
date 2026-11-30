@@ -109,6 +109,15 @@ public class OnboardingActivity extends BaseActivity {
         initViews();
         setupPrePopulatedData();
         setupListeners();
+
+        // Prevent bypassing onboarding via Back button / gesture
+        getOnBackPressedDispatcher().addCallback(this, new androidx.activity.OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                // Onboarding is strictly required. Minimize app instead of bypassing to another screen.
+                moveTaskToBack(true);
+            }
+        });
     }
 
     private void initViews() {
@@ -699,7 +708,7 @@ public class OnboardingActivity extends BaseActivity {
                     JsonObject data = response.body();
                     if (data.has("ok") && data.get("ok").getAsBoolean()) {
                         Log.d(TAG, "✅ Profile saved to backend successfully");
-                        completeOnboardingAndProceed(name, gender);
+                        completeOnboardingAndProceed(name, gender, city, dob);
                         return;
                     }
                 }
@@ -710,10 +719,9 @@ public class OnboardingActivity extends BaseActivity {
                     return;
                 }
 
-                // If backend still throws, do NOT lock the user out!
-                // Cache locally and proceed to main app so user is not blocked.
-                Log.w(TAG, "⚠️ Proceeding with local profile completion after server error");
-                completeOnboardingAndProceed(name, gender);
+                // Strictly do not proceed without backend confirmation
+                setSavingState(false);
+                Toast.makeText(OnboardingActivity.this, "Could not save profile (Error " + response.code() + "). Please tap Start Camverz to try again.", Toast.LENGTH_LONG).show();
             }
 
             @Override
@@ -725,14 +733,16 @@ public class OnboardingActivity extends BaseActivity {
                     return;
                 }
 
-                // Zero-dropoff policy: save locally and allow entry into app
-                Log.w(TAG, "⚠️ Network offline, completing onboarding locally");
-                completeOnboardingAndProceed(name, gender);
+                // Strictly do not proceed on failure
+                setSavingState(false);
+                Toast.makeText(OnboardingActivity.this, "Network connection error. Please tap Start Camverz to try again.", Toast.LENGTH_LONG).show();
             }
         });
     }
 
-    private void completeOnboardingAndProceed(String name, String gender) {
+    private void completeOnboardingAndProceed(String name, String gender, String city, String dob) {
+        tokenManager.saveUserCity(city);
+        tokenManager.saveUserDob(dob);
         tokenManager.setOnboardingComplete(true);
         tokenManager.saveUser(
                 tokenManager.getUserId(),

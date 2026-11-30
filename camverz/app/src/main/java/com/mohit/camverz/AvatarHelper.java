@@ -119,37 +119,17 @@ public class AvatarHelper {
             }
         }
 
-        // 1. Try photoUrl first if valid HTTP URL or relative path
-        if (photoUrl != null && !photoUrl.trim().isEmpty() && !"null".equalsIgnoreCase(photoUrl)) {
-            if (photoUrl.startsWith("http") || photoUrl.contains("/")) {
-                Glide.with(context)
-                        .load(photoUrl)
-                        .placeholder(fallbackResId)
-                        .error(fallbackResId)
-                        .circleCrop()
-                        .into(imageView);
-                return;
-            }
-            int photoResId = resolveAvatarResId(context, photoUrl);
-            if (photoResId != 0) {
-                Glide.with(context)
-                        .load(photoResId)
-                        .placeholder(fallbackResId)
-                        .error(fallbackResId)
-                        .circleCrop()
-                        .into(imageView);
-                return;
-            }
-        }
+        // Set immediate local fallback image so white placeholder silhouette is never visible
+        imageView.setImageResource(fallbackResId);
 
-        // 2. Try avatar field (could be HTTP URL or drawable name/number like av1, 1, avatar1, etc.)
+        // 1. Try local avatar resource first (av1..av15) - native Camverz avatars are primary & guaranteed to render
         if (avatar != null && !avatar.trim().isEmpty() && !"null".equalsIgnoreCase(avatar)) {
             if (avatar.startsWith("http") || avatar.contains("/")) {
                 Glide.with(context)
                         .load(avatar)
+                        .dontAnimate()
                         .placeholder(fallbackResId)
                         .error(fallbackResId)
-                        .circleCrop()
                         .into(imageView);
                 return;
             }
@@ -158,9 +138,32 @@ public class AvatarHelper {
             if (avatarResId != 0) {
                 Glide.with(context)
                         .load(avatarResId)
+                        .dontAnimate()
                         .placeholder(fallbackResId)
                         .error(fallbackResId)
-                        .circleCrop()
+                        .into(imageView);
+                return;
+            }
+        }
+
+        // 2. Try photoUrl if valid (e.g. Google profile picture or custom upload)
+        if (photoUrl != null && !photoUrl.trim().isEmpty() && !"null".equalsIgnoreCase(photoUrl)) {
+            if (photoUrl.startsWith("http") || photoUrl.contains("/")) {
+                Glide.with(context)
+                        .load(photoUrl)
+                        .dontAnimate()
+                        .placeholder(fallbackResId)
+                        .error(fallbackResId)
+                        .into(imageView);
+                return;
+            }
+            int photoResId = resolveAvatarResId(context, photoUrl);
+            if (photoResId != 0) {
+                Glide.with(context)
+                        .load(photoResId)
+                        .dontAnimate()
+                        .placeholder(fallbackResId)
+                        .error(fallbackResId)
                         .into(imageView);
                 return;
             }
@@ -169,7 +172,7 @@ public class AvatarHelper {
         // 3. Fallback: Load the assigned avatar graphic (av1..av15)
         Glide.with(context)
                 .load(fallbackResId)
-                .circleCrop()
+                .dontAnimate()
                 .into(imageView);
     }
 

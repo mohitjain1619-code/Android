@@ -61,6 +61,7 @@ public class BroadcastCallAcceptActivity extends BaseActivity {
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        CallRingtoneManager.getInstance().stop();
         setContentView(R.layout.activity_broadcast_call_accept);
 
         initViews();
@@ -284,6 +285,7 @@ public class BroadcastCallAcceptActivity extends BaseActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        CallRingtoneManager.getInstance().stop();
         if (pulseAnimator != null) {
             pulseAnimator.cancel();
             pulseAnimator = null;

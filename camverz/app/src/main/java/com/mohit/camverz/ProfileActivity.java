@@ -813,7 +813,21 @@ public class ProfileActivity extends BaseActivity {
                 bio.setText(userBio != null ? userBio : "");
             }
         }
-        profileDetails.setText(String.format("%d, %s", getAge(visitedUser.getDob()), visitedUser.getCity()));
+        int userAge = getAge(visitedUser.getDob());
+        String userCity = (visitedUser.getCity() != null && !visitedUser.getCity().trim().isEmpty() && !"null".equalsIgnoreCase(visitedUser.getCity())) ? visitedUser.getCity().trim() : "";
+        if (userAge > 0 && !userCity.isEmpty()) {
+            profileDetails.setText(String.format("%d, %s", userAge, userCity));
+            profileDetails.setVisibility(View.VISIBLE);
+        } else if (userAge > 0) {
+            profileDetails.setText(String.valueOf(userAge));
+            profileDetails.setVisibility(View.VISIBLE);
+        } else if (!userCity.isEmpty()) {
+            profileDetails.setText(userCity);
+            profileDetails.setVisibility(View.VISIBLE);
+        } else {
+            profileDetails.setText("");
+            profileDetails.setVisibility(View.GONE);
+        }
         
         followersCount.setText(String.valueOf(visitedUser.getFollowersCount()));
         followingCount.setText(String.valueOf(visitedUser.getFollowingCount()));

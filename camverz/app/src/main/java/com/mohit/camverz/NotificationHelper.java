@@ -19,7 +19,7 @@ import android.util.Log;
 public class NotificationHelper {
     private static final String TAG = "NotificationHelper";
 
-    public static final String CHANNEL_CALLS = "camverz_calls";
+    public static final String CHANNEL_CALLS = "camverz_calls_v2";
     public static final String CHANNEL_CHATS = "camverz_chats";
     public static final String CHANNEL_SOCIAL = "camverz_social";
     public static final String CHANNEL_MARKETING = "camverz_marketing";
@@ -35,18 +35,24 @@ public class NotificationHelper {
         if (manager == null) return;
 
         try {
+            // Delete legacy channel so Android re-registers the new loud ringtone channel without caching old low volume
+            try {
+                manager.deleteNotificationChannel("camverz_calls");
+            } catch (Exception ignored) {}
+
             // 1. URGENT CALL CHANNEL (Max Importance, Ringtone Sound, Heads-up)
             NotificationChannel callChannel = new NotificationChannel(
                     CHANNEL_CALLS,
                     "Incoming Calls",
                     NotificationManager.IMPORTANCE_HIGH
             );
-            callChannel.setDescription("High-priority alerts for incoming 1-on-1 audio and video calls");
+            callChannel.setDescription("High-priority loud ringtone alerts for incoming 1-on-1 audio and video calls");
             callChannel.enableLights(true);
             callChannel.setLightColor(0xFF6366F1); // Brand Indigo
             callChannel.enableVibration(true);
-            callChannel.setVibrationPattern(new long[]{0, 800, 300, 800, 300, 800});
+            callChannel.setVibrationPattern(new long[]{0, 1000, 500, 1000, 500, 1000});
             callChannel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            callChannel.setBypassDnd(true);
 
             Uri callSoundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
             if (callSoundUri == null) {
@@ -55,6 +61,7 @@ public class NotificationHelper {
             AudioAttributes callAudioAttributes = new AudioAttributes.Builder()
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                    .setFlags(AudioAttributes.FLAG_AUDIBILITY_ENFORCED)
                     .build();
             callChannel.setSound(callSoundUri, callAudioAttributes);
             manager.createNotificationChannel(callChannel);
@@ -133,7 +140,7 @@ public class NotificationHelper {
             String body = (callerName != null && !callerName.isEmpty() ? callerName : "Someone") + " is calling you...";
 
             androidx.core.app.NotificationCompat.Builder builder = new androidx.core.app.NotificationCompat.Builder(context, CHANNEL_CALLS)
-                    .setSmallIcon(R.drawable.ic_notification_bell)
+                    .setSmallIcon(R.drawable.ic_notification_camverz)
                     .setContentTitle(title)
                     .setContentText(body)
                     .setPriority(androidx.core.app.NotificationCompat.PRIORITY_MAX)
@@ -143,6 +150,11 @@ public class NotificationHelper {
                     .setContentIntent(fullScreenPendingIntent)
                     .setFullScreenIntent(fullScreenPendingIntent, true)
                     .setColor(androidx.core.content.ContextCompat.getColor(context, R.color.accent_primary));
+
+            android.graphics.Bitmap appLogo = android.graphics.BitmapFactory.decodeResource(context.getResources(), R.drawable.ic_app_logo);
+            if (appLogo != null) {
+                builder.setLargeIcon(appLogo);
+            }
 
             androidx.core.app.NotificationManagerCompat manager = androidx.core.app.NotificationManagerCompat.from(context);
             manager.notify(INCOMING_CALL_NOTIFICATION_ID, builder.build());

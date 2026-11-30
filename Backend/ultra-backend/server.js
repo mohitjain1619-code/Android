@@ -499,7 +499,7 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
         title,
         body,
         type: "match_broadcast",
-        channelId: "camverz_calls",
+        channelId: "camverz_calls_v2",
         highPriority: true,
         sound: "default",
         data: {
@@ -1174,7 +1174,7 @@ io.on("connection", (socket) => {
         title: isVideo ? "Incoming Video Call" : "Incoming Voice Call",
         body: `${callerName || "Someone"} is calling you...`,
         type: "call",
-        channelId: "camverz_calls",
+        channelId: "camverz_calls_v2",
         highPriority: true,
         data: {
           callerId: String(callerId),
@@ -1246,7 +1246,7 @@ io.on("connection", (socket) => {
         title: "Call Cancelled",
         body: "Call cancelled by caller",
         type: "call_cancelled",
-        channelId: "camverz_calls",
+        channelId: "camverz_calls_v2",
         highPriority: true,
         data: { type: "call_cancelled" },
       });
@@ -1272,7 +1272,7 @@ io.on("connection", (socket) => {
         title: "Call Ended",
         body: "Call ended",
         type: "call_ended",
-        channelId: "camverz_calls",
+        channelId: "camverz_calls_v2",
         highPriority: true,
         data: { type: "call_ended" },
       });

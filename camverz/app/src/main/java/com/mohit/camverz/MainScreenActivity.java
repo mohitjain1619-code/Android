@@ -87,12 +87,8 @@ public class MainScreenActivity extends BaseActivity {
         tokenManager = TokenManager.getInstance(this);
         if (!tokenManager.isLoggedIn() || !tokenManager.isOnboardingComplete()) {
             Log.w(TAG, "Session inactive or onboarding incomplete. Redirecting to appropriate screen.");
-            Intent intent;
-            if (!tokenManager.isLoggedIn()) {
-                intent = new Intent(this, LoginActivity.class);
-            } else {
-                intent = new Intent(this, OnboardingActivity.class);
-            }
+            Intent intent = new Intent(this, !tokenManager.isLoggedIn() ? LoginActivity.class : OnboardingActivity.class);
+            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
             startActivity(intent);
             finish();
             return;
@@ -562,6 +558,13 @@ public class MainScreenActivity extends BaseActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (!tokenManager.isLoggedIn() || !tokenManager.isOnboardingComplete()) {
+            Intent intent = new Intent(this, !tokenManager.isLoggedIn() ? LoginActivity.class : OnboardingActivity.class);
+            intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            startActivity(intent);
+            finish();
+            return;
+        }
         if (appUpdateHelper != null) {
             appUpdateHelper.checkUpdateInProgress();
         }

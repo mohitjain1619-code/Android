@@ -24,6 +24,8 @@ public class CallRingtoneManager {
     private ToneGenerator outgoingToneGenerator;
     private Vibrator vibrator;
     private boolean isPlaying = false;
+    private final android.os.Handler autoStopHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable autoStopRunnable = this::stop;
 
     private CallRingtoneManager() {}
 
@@ -52,20 +54,26 @@ public class CallRingtoneManager {
             }
 
             incomingRingtone = RingtoneManager.getRingtone(context.getApplicationContext(), ringtoneUri);
+            autoStopHandler.removeCallbacks(autoStopRunnable);
+
             if (incomingRingtone != null) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                     AudioAttributes attributes = new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .setFlags(AudioAttributes.FLAG_AUDIBILITY_ENFORCED)
                             .build();
                     incomingRingtone.setAudioAttributes(attributes);
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    incomingRingtone.setLooping(true);
                 }
                 incomingRingtone.play();
             }
 
             vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
             if (vibrator != null && vibrator.hasVibrator()) {
-                long[] pattern = {0, 800, 400, 800, 400, 800};
+                long[] pattern = {0, 1000, 500, 1000, 500, 1000};
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     vibrator.vibrate(android.os.VibrationEffect.createWaveform(pattern, 0));
                 } else {
@@ -74,7 +82,9 @@ public class CallRingtoneManager {
             }
 
             isPlaying = true;
-            Log.d(TAG, "🔔 Incoming call ringtone started");
+            autoStopHandler.removeCallbacks(autoStopRunnable);
+            autoStopHandler.postDelayed(autoStopRunnable, 25000); // 25s auto silence
+            Log.d(TAG, "🔔 Incoming call ringtone started (looping loud ringtone with 25s timeout)");
         } catch (Exception e) {
             Log.e(TAG, "Error starting incoming ringtone: " + e.getMessage());
         }
@@ -101,6 +111,8 @@ public class CallRingtoneManager {
      */
     public synchronized void stop() {
         try {
+            autoStopHandler.removeCallbacks(autoStopRunnable);
+
             if (incomingRingtone != null) {
                 if (incomingRingtone.isPlaying()) {
                     incomingRingtone.stop();

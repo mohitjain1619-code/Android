@@ -21,6 +21,7 @@ public class NotificationRoutingActivity extends Activity {
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        CallRingtoneManager.getInstance().stop();
 
         try {
             Intent incoming = getIntent();

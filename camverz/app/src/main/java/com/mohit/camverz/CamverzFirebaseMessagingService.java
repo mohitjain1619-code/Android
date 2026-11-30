@@ -134,7 +134,7 @@ public class CamverzFirebaseMessagingService extends FirebaseMessagingService {
             }
 
             NotificationCompat.Builder builder = new NotificationCompat.Builder(this, channelId)
-                    .setSmallIcon(R.drawable.ic_notification_bell)
+                    .setSmallIcon(R.drawable.ic_notification_camverz)
                     .setContentTitle(title)
                     .setContentText(body)
                     .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
@@ -149,46 +149,65 @@ public class CamverzFirebaseMessagingService extends FirebaseMessagingService {
                 if (soundUri != null) {
                     builder.setSound(soundUri);
                 }
-                builder.setVibrate(new long[]{0, 800, 300, 800, 300, 800});
+                builder.setVibrate(new long[]{0, 1000, 500, 1000, 500, 1000});
                 builder.setFullScreenIntent(pendingIntent, true);
-                if ("call".equalsIgnoreCase(type)) {
-                    builder.setOngoing(true);
-                    CallRingtoneManager.getInstance().startIncomingRinging(this);
+                builder.setOngoing(true);
+                // Trigger loud, continuous incoming call ringing & vibration
+                CallRingtoneManager.getInstance().startIncomingRinging(this);
+            }
+
+            // Set default large icon to rich Camverz App Logo
+            Bitmap defaultAppLogo = android.graphics.BitmapFactory.decodeResource(getResources(), R.drawable.ic_app_logo);
+            if (defaultAppLogo != null) {
+                builder.setLargeIcon(defaultAppLogo);
+            }
+
+            // Check for avatar
+            String avatarKey = data.get("targetUserAvatar");
+            if (avatarKey == null || avatarKey.isEmpty()) {
+                avatarKey = data.get("callerAvatar");
+            }
+            if (avatarKey == null || avatarKey.isEmpty()) {
+                avatarKey = data.get("userAvatar");
+            }
+
+            if (avatarKey != null && !avatarKey.isEmpty()) {
+                if (avatarKey.startsWith("http://") || avatarKey.startsWith("https://")) {
+                    final int finalNotifId = notificationId;
+                    Glide.with(getApplicationContext())
+                            .asBitmap()
+                            .load(avatarKey)
+                            .circleCrop()
+                            .into(new CustomTarget<Bitmap>() {
+                                @Override
+                                public void onResourceReady(@NonNull Bitmap resource, @Nullable Transition<? super Bitmap> transition) {
+                                    builder.setLargeIcon(resource);
+                                    dispatchNotification(finalNotifId, builder.build());
+                                }
+
+                                @Override
+                                public void onLoadCleared(@Nullable Drawable placeholder) {
+                                    dispatchNotification(finalNotifId, builder.build());
+                                }
+
+                                @Override
+                                public void onLoadFailed(@Nullable Drawable errorDrawable) {
+                                    dispatchNotification(finalNotifId, builder.build());
+                                }
+                            });
+                    return;
+                } else {
+                    int localAvatarRes = AvatarHelper.resolveAvatarResId(getApplicationContext(), avatarKey);
+                    if (localAvatarRes != 0) {
+                        Bitmap localAvatarBitmap = android.graphics.BitmapFactory.decodeResource(getResources(), localAvatarRes);
+                        if (localAvatarBitmap != null) {
+                            builder.setLargeIcon(localAvatarBitmap);
+                        }
+                    }
                 }
             }
 
-            // Asynchronously load avatar if provided, otherwise dispatch immediately
-            String avatarUrl = data.get("targetUserAvatar");
-            if (avatarUrl == null || avatarUrl.isEmpty()) {
-                avatarUrl = data.get("callerAvatar");
-            }
-
-            if (avatarUrl != null && !avatarUrl.isEmpty() && (avatarUrl.startsWith("http://") || avatarUrl.startsWith("https://"))) {
-                final int finalNotifId = notificationId;
-                Glide.with(getApplicationContext())
-                        .asBitmap()
-                        .load(avatarUrl)
-                        .circleCrop()
-                        .into(new CustomTarget<Bitmap>() {
-                            @Override
-                            public void onResourceReady(@NonNull Bitmap resource, @Nullable Transition<? super Bitmap> transition) {
-                                builder.setLargeIcon(resource);
-                                dispatchNotification(finalNotifId, builder.build());
-                            }
-
-                            @Override
-                            public void onLoadCleared(@Nullable Drawable placeholder) {
-                                dispatchNotification(finalNotifId, builder.build());
-                            }
-
-                            @Override
-                            public void onLoadFailed(@Nullable Drawable errorDrawable) {
-                                dispatchNotification(finalNotifId, builder.build());
-                            }
-                        });
-            } else {
-                dispatchNotification(notificationId, builder.build());
-            }
+            dispatchNotification(notificationId, builder.build());
 
         } catch (Exception e) {
             Log.e(TAG, "Error processing FCM notification", e);
