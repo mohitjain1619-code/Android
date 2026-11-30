@@ -554,11 +554,15 @@ public class LoginActivity extends BaseActivity {
                                 && (dob != null && !dob.trim().isEmpty());
 
                         if (isProfileComplete) {
+                            tokenManager.saveUserCity(city);
+                            tokenManager.saveUserDob(dob);
                             tokenManager.setOnboardingComplete(true);
                             goToMainScreen();
                         } else {
+                            tokenManager.saveUserCity("");
+                            tokenManager.saveUserDob("");
                             tokenManager.setOnboardingComplete(false);
-                            goToGenderSelection(userName, gender, null, null);
+                            goToGenderSelection(userName, gender, city, dob);
                         }
                     } else {
                         Log.w(TAG, "❌ Backend auth response not ok");

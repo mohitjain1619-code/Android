@@ -62,6 +62,18 @@ public class ProfileUpdateManager {
     }
 
     /**
+     * Broadcasts profile changes locally to all open screens in this app process.
+     */
+    public static void broadcastLocalProfileUpdate(Context context, String userId, String name, String avatar) {
+        if (context == null || userId == null) return;
+        Intent intent = new Intent(ACTION_PROFILE_UPDATED);
+        intent.putExtra(EXTRA_USER_ID, userId);
+        intent.putExtra(EXTRA_NAME, name);
+        intent.putExtra(EXTRA_AVATAR, avatar);
+        LocalBroadcastManager.getInstance(context.getApplicationContext()).sendBroadcast(intent);
+    }
+
+    /**
      * Broadcasts profile changes locally to all open screens AND emits Socket.IO event to backend.
      */
     public static void broadcastProfileUpdate(Context context, String userId, String name, String avatar) {

@@ -166,7 +166,10 @@ public class FeedActivity extends BaseActivity {
                     for (Post post : postList) {
                         if (userId != null && userId.equals(post.getUserId())) {
                             if (newName != null && !newName.isEmpty()) post.setUsername(newName);
-                            if (newAvatar != null && !newAvatar.isEmpty()) post.setUserAvatar(newAvatar);
+                            if (newAvatar != null && !newAvatar.isEmpty()) {
+                                post.setUserAvatar(newAvatar);
+                                post.setUserPhotoUrl(newAvatar);
+                            }
                             updated = true;
                         }
                     }
@@ -347,6 +350,7 @@ public class FeedActivity extends BaseActivity {
                                     post.setUserId(optString(postObj, "userId", ""));
                                     post.setUsername(optString(postObj, "username", "Anonymous"));
                                     post.setUserAvatar(optString(postObj, "userAvatar", "av1"));
+                                    post.setUserPhotoUrl(optString(postObj, "userPhotoUrl", ""));
                                     post.setLikeCount(optInt(postObj, "likeCount", 0));
                                     post.setCommentCount(optInt(postObj, "commentCount", 0));
                                     post.setLikedByMe(optBoolean(postObj, "likedByMe", false));

@@ -41,9 +41,9 @@ public class AvatarSelectionAdapter extends RecyclerView.Adapter<AvatarSelection
         int avatarResId = AvatarHelper.resolveAvatarResId(context, avatarName);
         
         if (avatarResId != 0) {
-            Glide.with(context).load(avatarResId).into(holder.avatarImage);
+            holder.avatarImage.setImageResource(avatarResId);
         } else {
-            Glide.with(context).load(R.drawable.av1).into(holder.avatarImage);
+            holder.avatarImage.setImageResource(R.drawable.av1);
         }
 
         holder.itemView.setOnClickListener(v -> listener.onAvatarSelected(avatarName));

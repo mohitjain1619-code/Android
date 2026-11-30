@@ -98,11 +98,17 @@ public class BaseActivity extends AppCompatActivity {
         // Initialize AdManager globally across all activities (isolated from AdTestingActivity and LanguageSelectionActivity)
         if (!getClass().getSimpleName().contains("AdTestingActivity")
                 && !getClass().getSimpleName().contains("LanguageSelectionActivity")) {
-            try {
-                initializeIronSource(this);
-            } catch (Throwable t) {
-                Log.e(TAG, "Error initializing IronSource in BaseActivity", t);
-            }
+            // Post slightly on main looper so that transient redirect activities (like LoginActivity redirecting to LanguageSelection)
+            // don't initialize heavy ad SDKs on an activity that is finishing
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                if (!isFinishing() && !isDestroyed()) {
+                    try {
+                        initializeIronSource(this);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "Error initializing IronSource in BaseActivity", t);
+                    }
+                }
+            });
         }
     }
 

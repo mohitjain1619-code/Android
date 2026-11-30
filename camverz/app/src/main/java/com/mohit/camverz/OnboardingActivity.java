@@ -699,7 +699,8 @@ public class OnboardingActivity extends BaseActivity {
             profileUpdate.put("country", detectedCountry);
         }
         profileUpdate.put("dob", dob);
-        profileUpdate.put("avatar", "av1");
+        String defaultAvatar = "female".equalsIgnoreCase(gender) ? "av3" : "av2";
+        profileUpdate.put("avatar", defaultAvatar);
 
         api.updateMe(profileUpdate).enqueue(new Callback<JsonObject>() {
             @Override
@@ -744,12 +745,13 @@ public class OnboardingActivity extends BaseActivity {
         tokenManager.saveUserCity(city);
         tokenManager.saveUserDob(dob);
         tokenManager.setOnboardingComplete(true);
+        String defaultAvatar = "female".equalsIgnoreCase(gender) ? "av3" : "av2";
         tokenManager.saveUser(
                 tokenManager.getUserId(),
                 name,
                 tokenManager.getUserEmail(),
                 gender,
-                "av1",
+                defaultAvatar,
                 tokenManager.isVerified()
         );
         tokenManager.setSexPreference(selectedSexPreference);

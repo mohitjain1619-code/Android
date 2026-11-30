@@ -142,6 +142,9 @@ public class ChatActivity extends BaseActivity {
                             }
                             String finalPhotoUrl = (fetchedPhotoUrl != null && !fetchedPhotoUrl.isEmpty()) ? fetchedPhotoUrl : receiverPhotoUrl;
                             AvatarHelper.loadAvatar(ChatActivity.this, finalPhotoUrl, receiverAvatar, receiverName, toolbarAvatar);
+                            if (chatAdapter != null) {
+                                chatAdapter.updateReceiverAvatar(receiverAvatar, finalPhotoUrl);
+                            }
                         }
                     }
                 }
@@ -163,6 +166,9 @@ public class ChatActivity extends BaseActivity {
                         receiverAvatar = newAvatar;
                         if (toolbarAvatar != null) {
                             AvatarHelper.loadAvatar(this, receiverAvatar, receiverAvatar, receiverName, toolbarAvatar);
+                        }
+                        if (chatAdapter != null) {
+                            chatAdapter.updateReceiverAvatar(receiverAvatar, null);
                         }
                     }
                 }

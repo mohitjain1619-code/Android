@@ -718,6 +718,22 @@ public class MainScreenActivity extends BaseActivity {
 
         newMessageListener = args -> runOnUiThread(this::fetchUnreadMessages);
         socket.on("new_message", newMessageListener);
+
+        socket.on("profile_updated", args -> {
+            if (args != null && args.length > 0) {
+                try {
+                    JSONObject data = (JSONObject) args[0];
+                    String uid = data.optString("userId");
+                    String name = data.optString("name");
+                    String avatar = data.optString("avatar");
+                    if (!uid.isEmpty()) {
+                        ProfileUpdateManager.broadcastLocalProfileUpdate(MainScreenActivity.this, uid, name, avatar);
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "Error handling socket profile_updated", e);
+                }
+            }
+        });
     }
 
     private void logout() {

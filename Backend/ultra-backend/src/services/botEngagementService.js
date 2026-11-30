@@ -2723,17 +2723,24 @@ function cleanAIResponse(text) {
   // 4. Intercept AI Inner Meta-Monologue / Chain-of-Thought / Prompt Leakage
   // Blocks leakage like: "The user is asking a direct, explicit question... I need to respond as Pooja Nair..."
   if (
-    /the user is (asking|saying|male|female|curious|looking|seeking)/i.test(normalized) ||
-    /i need to respond as/i.test(normalized) ||
-    /i should respond as/i.test(normalized) ||
-    /the prompt allows/i.test(normalized) ||
-    /the prompt asks/i.test(normalized) ||
-    /as a college student in/i.test(normalized) ||
-    /in this scenario/i.test(normalized) ||
-    /my task is to/i.test(normalized) ||
-    /respond in character/i.test(normalized) ||
+    /\bthe user is\b/i.test(normalized) ||
+    /\buser is asking\b/i.test(normalized) ||
+    /\buser (wants|said|replied|sent|feels)\b/i.test(normalized) ||
+    /\bi (need to|should|must|will|have to) respond\b/i.test(normalized) ||
+    /\bthe prompt\b/i.test(normalized) ||
+    /\bmy persona\b/i.test(normalized) ||
+    /\bmy character\b/i.test(normalized) ||
+    /\bin this scenario\b/i.test(normalized) ||
+    /\bmy task is\b/i.test(normalized) ||
+    /\brespond in character\b/i.test(normalized) ||
+    /\bconsenting adult\b/i.test(normalized) ||
+    /\bdirty talk without judgment\b/i.test(normalized) ||
+    /\bchain of thought\b/i.test(normalized) ||
+    /\binternal thought\b/i.test(normalized) ||
+    /\bexplicit question\b/i.test(normalized) ||
+    /\bsexual experience\b/i.test(normalized) ||
     /talking as [a-z]+/i.test(normalized) ||
-    /dirty talk without judgment/i.test(normalized)
+    /as a college student in/i.test(normalized)
   ) {
     console.warn(`🛡️ [AI CoT Leak Intercepted & Blocked]: "${cleaned.substring(0, 80)}..."`);
     return null;

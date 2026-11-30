@@ -399,6 +399,19 @@ async function runMigrations() {
       console.warn("Bot seeding deferred:", e.message);
     }
 
+    // Auto-clean any historical leaked AI meta-thought messages from DB
+    try {
+      await pool.query(`
+        DELETE FROM messages 
+        WHERE text ILIKE '%the user is asking%' 
+           OR text ILIKE '%i need to respond as%' 
+           OR text ILIKE '%the prompt allows%' 
+           OR text ILIKE '%dirty talk without judgment%';
+      `);
+    } catch (e) {
+      console.warn("Message leak cleanup notice:", e.message);
+    }
+
     console.log("✅ Database migrations, FCM columns, message deleted_for, reply-to support, and speed indexing applied successfully!");
   } catch (err) {
     console.error("❌ Failed to apply database migrations or indexes:", err.message);

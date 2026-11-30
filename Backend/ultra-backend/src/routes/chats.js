@@ -35,7 +35,7 @@ router.get("/", async (req, res) => {
         otherUser: otherUser ? {
           id: otherUser.id,
           name: otherUser.name,
-          avatar: otherUser.avatar,
+          avatar: otherUser.avatar || "av1",
           photoUrl: otherUser.photo_url,
           gender: otherUser.gender,
           verified: otherUser.verified,
@@ -77,7 +77,7 @@ router.get("/:id/messages", async (req, res) => {
 
     const resolvedChatId = chat.id;
     let sql = `
-      SELECT m.*, u.name as sender_name, u.avatar as sender_avatar
+      SELECT m.*, u.name as sender_name, u.avatar as sender_avatar, u.photo_url as sender_photo_url
       FROM messages m
       JOIN users u ON u.id = m.sender_id
       WHERE m.chat_id = $1 AND NOT ($2 = ANY(COALESCE(m.deleted_for, '{}')))
@@ -101,7 +101,8 @@ router.get("/:id/messages", async (req, res) => {
         chatId: m.chat_id,
         senderId: m.sender_id,
         senderName: m.sender_name,
-        senderAvatar: m.sender_avatar,
+        senderAvatar: m.sender_avatar || "av1",
+        senderPhotoUrl: m.sender_photo_url || "",
         text: m.text,
         read: m.read,
         createdAt: m.created_at,

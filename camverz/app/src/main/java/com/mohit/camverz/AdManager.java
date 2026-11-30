@@ -167,7 +167,7 @@ public class AdManager {
      * Sets up test device whitelist to prevent HTTP 403 on developer hardware.
      */
     public synchronized void init(Activity activity) {
-        if (activity == null)
+        if (activity == null || activity.isFinishing() || activity.isDestroyed())
             return;
         this.appContext = activity.getApplicationContext();
 

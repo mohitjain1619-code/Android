@@ -40,6 +40,16 @@ public class ChatAdapter extends RecyclerView.Adapter<ChatAdapter.ViewHolder> {
         this.tokenManager = TokenManager.getInstance(context);
     }
 
+    public void updateReceiverAvatar(String receiverAvatar, String receiverPhotoUrl) {
+        if (receiverAvatar != null && !receiverAvatar.isEmpty()) {
+            this.receiverAvatar = receiverAvatar;
+        }
+        if (receiverPhotoUrl != null && !receiverPhotoUrl.isEmpty()) {
+            this.receiverPhotoUrl = receiverPhotoUrl;
+        }
+        notifyDataSetChanged();
+    }
+
     @NonNull
     @Override
     public ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {

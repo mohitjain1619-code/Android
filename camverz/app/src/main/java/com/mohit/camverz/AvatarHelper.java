@@ -66,9 +66,15 @@ public class AvatarHelper {
             return 0;
         }
 
-        String cleanAvatar = avatarName.replaceAll("(?i)\\.(png|jpg|jpeg|webp|xml)$", "").trim().toLowerCase();
+        String clean = avatarName.trim();
+        // Remove file extension
+        clean = clean.replaceAll("(?i)\\.(png|jpg|jpeg|webp|xml)$", "").trim().toLowerCase();
+        // Extract filename if it was a path (e.g. /avatars/av3 -> av3)
+        if (clean.contains("/")) {
+            clean = clean.substring(clean.lastIndexOf("/") + 1).trim();
+        }
 
-        switch (cleanAvatar) {
+        switch (clean) {
             case "av1": case "1": case "avatar1": case "avatar_1": return R.drawable.av1;
             case "av2": case "2": case "avatar2": case "avatar_2": return R.drawable.av2;
             case "av3": case "3": case "avatar3": case "avatar_3": return R.drawable.av3;
@@ -91,16 +97,22 @@ public class AvatarHelper {
             case "ic_avatar_5": return R.drawable.ic_avatar_5;
         }
 
+        // Check if digits only (e.g. "01" -> "1", "07" -> "7")
+        String digitsOnly = clean.replaceAll("[^0-9]", "");
+        if (!digitsOnly.isEmpty()) {
+            try {
+                int num = Integer.parseInt(digitsOnly);
+                if (num >= 1 && num <= 15) {
+                    return resolveAvatarResId(context, "av" + num);
+                }
+            } catch (Exception ignored) {}
+        }
+
         if (context == null) return 0;
 
         try {
-            int avatarResId = context.getResources().getIdentifier(cleanAvatar, "drawable", context.getPackageName());
+            int avatarResId = context.getResources().getIdentifier(clean, "drawable", context.getPackageName());
             if (avatarResId != 0) return avatarResId;
-
-            String digitsOnly = cleanAvatar.replaceAll("[^0-9]", "");
-            if (!digitsOnly.isEmpty()) {
-                return resolveAvatarResId(context, "av" + digitsOnly);
-            }
         } catch (Exception ignored) {}
 
         return 0;
@@ -109,7 +121,7 @@ public class AvatarHelper {
     public static void loadAvatar(Context context, String photoUrl, String avatar, String userName, ImageView imageView) {
         if (!isValidContext(context) || imageView == null) return;
 
-        // Calculate a deterministic fallback drawable resource ID (av1..av15) based on userName
+        // 1. Calculate deterministic fallback based on userName (av2..av15)
         int fallbackResId = R.drawable.av1;
         if (userName != null && !userName.trim().isEmpty()) {
             int avatarNum = (Math.abs(userName.hashCode()) % 15) + 1;
@@ -119,12 +131,9 @@ public class AvatarHelper {
             }
         }
 
-        // Set immediate local fallback image so white placeholder silhouette is never visible
-        imageView.setImageResource(fallbackResId);
-
-        // 1. Try local avatar resource first (av1..av15) - native Camverz avatars are primary & guaranteed to render
+        // 2. Try avatar string as local resource first (av1..av15)
         if (avatar != null && !avatar.trim().isEmpty() && !"null".equalsIgnoreCase(avatar)) {
-            if (avatar.startsWith("http") || avatar.contains("/")) {
+            if (avatar.startsWith("http://") || avatar.startsWith("https://")) {
                 Glide.with(context)
                         .load(avatar)
                         .dontAnimate()
@@ -136,19 +145,17 @@ public class AvatarHelper {
 
             int avatarResId = resolveAvatarResId(context, avatar);
             if (avatarResId != 0) {
-                Glide.with(context)
-                        .load(avatarResId)
-                        .dontAnimate()
-                        .placeholder(fallbackResId)
-                        .error(fallbackResId)
-                        .into(imageView);
+                try {
+                    Glide.with(context).clear(imageView);
+                } catch (Exception ignored) {}
+                imageView.setImageResource(avatarResId);
                 return;
             }
         }
 
-        // 2. Try photoUrl if valid (e.g. Google profile picture or custom upload)
+        // 3. Try photoUrl if valid (e.g. Google profile picture or custom upload)
         if (photoUrl != null && !photoUrl.trim().isEmpty() && !"null".equalsIgnoreCase(photoUrl)) {
-            if (photoUrl.startsWith("http") || photoUrl.contains("/")) {
+            if (photoUrl.startsWith("http://") || photoUrl.startsWith("https://")) {
                 Glide.with(context)
                         .load(photoUrl)
                         .dontAnimate()
@@ -159,21 +166,19 @@ public class AvatarHelper {
             }
             int photoResId = resolveAvatarResId(context, photoUrl);
             if (photoResId != 0) {
-                Glide.with(context)
-                        .load(photoResId)
-                        .dontAnimate()
-                        .placeholder(fallbackResId)
-                        .error(fallbackResId)
-                        .into(imageView);
+                try {
+                    Glide.with(context).clear(imageView);
+                } catch (Exception ignored) {}
+                imageView.setImageResource(photoResId);
                 return;
             }
         }
 
-        // 3. Fallback: Load the assigned avatar graphic (av1..av15)
-        Glide.with(context)
-                .load(fallbackResId)
-                .dontAnimate()
-                .into(imageView);
+        // 4. Synchronous reliable fallback: Set immediate colorful 3D avatar
+        try {
+            Glide.with(context).clear(imageView);
+        } catch (Exception ignored) {}
+        imageView.setImageResource(fallbackResId);
     }
 
     public static void loadAvatar(Context context, String avatar, String userName, ImageView imageView) {

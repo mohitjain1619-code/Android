@@ -53,8 +53,27 @@ public class CamverzApp extends Application {
                 writer.close();
             } catch (Throwable ignored) {}
 
+            // Production safety: If error is on a background worker thread (e.g. ad networks, analytics, socket, billing),
+            // isolate it so a 3rd party thread timeout/drop never kills the entire app process!
+            if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+                Log.w(TAG, "🛡️ Gracefully handled non-fatal background thread exception on [" + thread.getName() + "]", throwable);
+                return;
+            }
+
             if (defaultHandler != null) {
                 defaultHandler.uncaughtException(thread, throwable);
+            }
+        });
+
+        // SafeLooper: Catches non-fatal main thread runtime errors (e.g. BadTokenException when activity is finishing,
+        // view hierarchy glitches on low-end OEM ROMs, animation null pointers) to prevent immediate fatal crash dialogs
+        new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+            while (true) {
+                try {
+                    android.os.Looper.loop();
+                } catch (Throwable t) {
+                    Log.e(TAG, "🛡️ SafeLooper intercepted uncaught main thread exception: " + t.getMessage(), t);
+                }
             }
         });
 

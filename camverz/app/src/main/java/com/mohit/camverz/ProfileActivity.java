@@ -1016,6 +1016,9 @@ public class ProfileActivity extends BaseActivity {
                     if (data.has("ok") && data.get("ok").getAsBoolean()) {
                         Toast.makeText(ProfileActivity.this, getString(R.string.profile_updated_toast), Toast.LENGTH_SHORT).show();
                         if ("avatar".equals(field)) {
+                            if (visitedUser != null) {
+                                visitedUser.setAvatar(value);
+                            }
                             AvatarHelper.loadAvatar(ProfileActivity.this, null, value, visitedUser != null ? visitedUser.getName() : tokenManager.getUserName(), profileImageView);
                             
                             // Save updated avatar in TokenManager
@@ -1028,6 +1031,15 @@ public class ProfileActivity extends BaseActivity {
                                 value,
                                 "male".equalsIgnoreCase(currentGender)
                             );
+                            if (postList != null && postAdapter != null) {
+                                for (Post p : postList) {
+                                    if (tokenManager.getUserId().equals(p.getUserId())) {
+                                        p.setUserAvatar(value);
+                                        p.setUserPhotoUrl(value);
+                                    }
+                                }
+                                postAdapter.notifyDataSetChanged();
+                            }
                             ProfileUpdateManager.broadcastProfileUpdate(ProfileActivity.this, tokenManager.getUserId(), tokenManager.getUserName(), value);
                         } else if ("name".equals(field)) {
                             // Save updated name in TokenManager

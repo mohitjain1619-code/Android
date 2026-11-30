@@ -719,6 +719,17 @@ io.on("connection", (socket) => {
     }
   });
 
+  // REAL-TIME PROFILE & AVATAR UPDATES
+  socket.on("profile_updated", (data) => {
+    try {
+      if (!data || !data.userId) return;
+      console.log(`👤 [Profile Update Broadcast] userId=${data.userId}, name=${data.name}, avatar=${data.avatar}`);
+      socket.broadcast.emit("profile_updated", data);
+    } catch (err) {
+      console.error("profile_updated socket error:", err);
+    }
+  });
+
   // JOIN QUEUE (Optimized, O(1) atomic matching)
   socket.on("join-queue", async ({ uid, gender, category }) => {
     socket.uid = uid; // Save on socket object for O(1) disconnect lookup

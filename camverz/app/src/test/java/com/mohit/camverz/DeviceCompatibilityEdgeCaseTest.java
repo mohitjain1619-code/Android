@@ -25,7 +25,7 @@ public class DeviceCompatibilityEdgeCaseTest {
     }
 
     private boolean shouldPerformAggressiveTrim(int level) {
-        return level >= 15; // TRIM_MEMORY_RUNNING_CRITICAL and above
+        return level == 15 || level >= 60; // TRIM_MEMORY_RUNNING_CRITICAL (15) or TRIM_MEMORY_MODERATE (60) / COMPLETE (80)
     }
 
     @Test
