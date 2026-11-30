@@ -391,7 +391,7 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
     const callerUser = await queryOne("SELECT id, name, gender, avatar, sex_preference FROM users WHERE id = $1", [callerUid]);
     if (!callerUser) return;
 
-    // Cooldown: at most 1 broadcast per caller every 45s to avoid notification spam
+    // Cooldown: at most 1 broadcast per caller every 10s to avoid notification spam while supporting rapid testing
     const cooldownKey = `camverz:bcast_cooldown:${callerUid}`;
     let inCooldown = false;
     try {
@@ -407,7 +407,7 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
 
     try {
       if (redisModule && redisModule.redis) {
-        await redisModule.redis.set(cooldownKey, "1", "EX", 45);
+        await redisModule.redis.set(cooldownKey, "1", "EX", 10);
       }
     } catch (e) {}
 
@@ -433,32 +433,23 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
     const cat = (category || "").toLowerCase();
     let sqlCondition = "";
 
-    if (cat === "lesbian" || (gen === "female" && cat === "lesbian")) {
-      // Lesbian caller seeking female
-      sqlCondition = `
-        gender = 'female'
-        AND (sex_preference = 'lesbian' OR sex_preference = 'both' OR sex_preference IS NULL OR sex_preference = '')
-      `;
-    } else if (cat === "gay" || (gen === "male" && cat === "gay")) {
-      // Gay caller seeking male
-      sqlCondition = `
-        gender = 'male'
-        AND (sex_preference = 'gay' OR sex_preference = 'both' OR sex_preference IS NULL OR sex_preference = '')
-      `;
+    // Exact matching strategy as requested:
+    // 1. Gay search -> ONLY boys (all male users)
+    // 2. Lesbian search -> ONLY girls (all female users)
+    // 3. Straight search -> Opposite gender (Male caller -> all girls; Female caller -> all boys)
+    if (cat === "lesbian") {
+      sqlCondition = `LOWER(gender) = 'female'`;
+    } else if (cat === "gay") {
+      sqlCondition = `LOWER(gender) = 'male'`;
     } else {
-      // Straight matching: opposite gender
-      if (gen === "male") {
-        sqlCondition = `
-          gender = 'female'
-          AND (sex_preference = 'straight' OR sex_preference IS NULL OR sex_preference = '')
-        `;
+      if (gen === "female") {
+        sqlCondition = `LOWER(gender) = 'male'`;
       } else {
-        sqlCondition = `
-          gender = 'male'
-          AND (sex_preference = 'straight' OR sex_preference IS NULL OR sex_preference = '')
-        `;
+        sqlCondition = `LOWER(gender) = 'female'`;
       }
     }
+
+    console.log(`📡 [Match Broadcast] Caller ${callerUser.name} (${callerUid}) searching for [${cat}] (${gen}). Target rule: ${sqlCondition}`);
 
     const sql = `
       SELECT id, name, gender, verified, fcm_token
@@ -467,18 +458,18 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
         AND fcm_token IS NOT NULL
         AND fcm_token != ''
         AND ${sqlCondition}
-        AND (last_active_at IS NULL OR last_active_at > NOW() - INTERVAL '3 days')
+        AND (last_active_at IS NULL OR last_active_at > NOW() - INTERVAL '30 days')
       ORDER BY last_active_at DESC NULLS LAST
       LIMIT 100
     `;
 
     const candidates = await query(sql, [callerUid]);
     if (!candidates || !candidates.rows || candidates.rows.length === 0) {
-      console.log(`ℹ️ No eligible candidate devices found for broadcast match (${cat}/${gen})`);
+      console.log(`ℹ️ No eligible candidate devices found for broadcast match (${cat}/${gen}) with rule (${sqlCondition})`);
       return;
     }
 
-    console.log(`📢 [Match Broadcast] Dispatching to ${candidates.rows.length} candidates for caller ${callerUser.name} (${callerUid})`);
+    console.log(`📢 [Match Broadcast] Dispatching push to ${candidates.rows.length} candidate device(s) for caller ${callerUser.name} (${callerUid})`);
 
     const callerName = callerUser.name || "A Camverz User";
 
