@@ -56,6 +56,7 @@ public class IncomingCallHandler implements Application.ActivityLifecycleCallbac
     private Emitter.Listener callCancelledListener;
     private Emitter.Listener callFailedListener;
     private Emitter.Listener connectListener;
+    private Emitter.Listener matchBroadcastListener;
     
     private android.content.Context appContext;
 
@@ -196,15 +197,43 @@ public class IncomingCallHandler implements Application.ActivityLifecycleCallbac
             });
         };
         socket.on("private-call-cancelled", callCancelledListener);
+        matchBroadcastListener = args -> {
+            try {
+                if (args == null || args.length == 0) return;
+                JSONObject data = (JSONObject) args[0];
+                String bId = data.optString("broadcastId");
+                String cId = data.optString("callerId");
+                String cName = data.optString("callerName", "Camverz User");
+                String cAvatar = data.optString("callerAvatar", "av1");
+                String cGender = data.optString("callerGender", "");
+                String cat = data.optString("category", "");
+                boolean tVerified = "true".equalsIgnoreCase(data.optString("targetVerified"));
+
+                Context ctx = currentActivity != null && !currentActivity.isFinishing() && !currentActivity.isDestroyed()
+                        ? currentActivity
+                        : (appContext != null ? appContext : CamverzApp.getInstance());
+
+                mainHandler.post(() -> {
+                    NotificationHelper.showIncomingBroadcastNotification(
+                            ctx, bId, cId, cName, cAvatar, cGender, cat, tVerified
+                    );
+                });
+            } catch (Exception e) {
+                Log.e(TAG, "Error handling match_broadcast socket event", e);
+            }
+        };
+        socket.on("match_broadcast", matchBroadcastListener);
     }
 
     private void unregisterListeners() {
         if (socket == null) return;
         if (incomingCallListener != null) socket.off("incoming-private-call", incomingCallListener);
         if (callCancelledListener != null) socket.off("private-call-cancelled", callCancelledListener);
+        if (matchBroadcastListener != null) socket.off("match_broadcast", matchBroadcastListener);
         if (connectListener != null) socket.off(Socket.EVENT_CONNECT, connectListener);
         incomingCallListener = null;
         callCancelledListener = null;
+        matchBroadcastListener = null;
         connectListener = null;
     }
 

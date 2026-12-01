@@ -150,8 +150,9 @@ public class ConnectingActivity extends BaseActivity {
                 triggerClientBotFallback();
             }
         };
-        // 9.0s safety timer ensures that even if remote backend heartbeat resets or lags, user is matched seamlessly
-        clientBotFallbackHandler.postDelayed(clientBotFallbackRunnable, 9000);
+        // 14.0s safety timer ensures that even if remote backend heartbeat resets or lags, user is matched seamlessly
+        // Allows sufficient window for target broadcast recipient to hear loud ringtone and accept call
+        clientBotFallbackHandler.postDelayed(clientBotFallbackRunnable, 14000);
     }
 
     private void cancelClientBotFallback() {

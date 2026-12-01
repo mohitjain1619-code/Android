@@ -507,6 +507,13 @@ public class LoginActivity extends BaseActivity {
                         String token = data.get("token").getAsString();
                         tokenManager.saveToken(token);
 
+                        // Sync FCM token immediately upon successful login
+                        com.google.firebase.messaging.FirebaseMessaging.getInstance().getToken().addOnCompleteListener(fcmTask -> {
+                            if (fcmTask.isSuccessful() && fcmTask.getResult() != null) {
+                                tokenManager.syncFcmTokenToServer(LoginActivity.this, fcmTask.getResult());
+                            }
+                        });
+
                         // Clear saved referrer code once successfully registered
                         getSharedPreferences("camverz_prefs", MODE_PRIVATE)
                                 .edit()

@@ -759,6 +759,13 @@ public class OnboardingActivity extends BaseActivity {
             tokenManager.setFemalePostPrefConfirmed(false);
         }
 
+        // Sync FCM token immediately upon onboarding completion
+        com.google.firebase.messaging.FirebaseMessaging.getInstance().getToken().addOnCompleteListener(fcmTask -> {
+            if (fcmTask.isSuccessful() && fcmTask.getResult() != null) {
+                tokenManager.syncFcmTokenToServer(OnboardingActivity.this, fcmTask.getResult());
+            }
+        });
+
         if ("female".equalsIgnoreCase(gender)) {
             Log.d(TAG, "Female user detected: launching camera verification immediately");
             Intent intent = new Intent(OnboardingActivity.this, VerificationActivity.class);

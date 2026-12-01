@@ -364,19 +364,21 @@ public class TokenManager {
         if (token != null && !token.trim().isEmpty()) {
             saveFcmToken(token);
         }
-        final String fcm = getFcmToken();
+        final String fcm = (token != null && !token.trim().isEmpty()) ? token.trim() : getFcmToken();
         if (fcm == null || fcm.isEmpty() || !isLoggedIn()) {
+            android.util.Log.w("TokenManager", "FCM token deferred: fcm=" + (fcm != null ? "PRESENT" : "NULL") + ", isLoggedIn=" + isLoggedIn());
             return;
         }
 
         try {
+            android.util.Log.d("TokenManager", "Syncing FCM Token to server: " + fcm.substring(0, Math.min(15, fcm.length())) + "...");
             java.util.Map<String, Object> body = new java.util.HashMap<>();
             body.put("fcmToken", fcm);
             ApiClient.getInstance(context).getApi().updateFcmToken(body).enqueue(new retrofit2.Callback<com.google.gson.JsonObject>() {
                 @Override
                 public void onResponse(retrofit2.Call<com.google.gson.JsonObject> call, retrofit2.Response<com.google.gson.JsonObject> response) {
                     if (response.isSuccessful()) {
-                        android.util.Log.d("TokenManager", "✅ FCM Token successfully synced to server");
+                        android.util.Log.d("TokenManager", "✅ FCM Token successfully synced to server (HTTP 200)");
                     } else {
                         android.util.Log.w("TokenManager", "Failed to sync FCM Token: HTTP " + response.code());
                     }

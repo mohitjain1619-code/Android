@@ -478,8 +478,6 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
       SELECT id, name, gender, verified, fcm_token
       FROM users
       WHERE id != $1
-        AND fcm_token IS NOT NULL
-        AND fcm_token != ''
         AND ${sqlCondition}
         AND (last_active_at IS NULL OR last_active_at > NOW() - INTERVAL '30 days')
       ORDER BY last_active_at DESC NULLS LAST
@@ -492,7 +490,7 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
       return;
     }
 
-    console.log(`📢 [Match Broadcast] Dispatching push to ${candidates.rows.length} candidate device(s) for caller ${callerUser.name} (${callerUid})`);
+    console.log(`📢 [Match Broadcast] Dispatching to ${candidates.rows.length} candidate device(s) for caller ${callerUser.name} (${callerUid})`);
 
     const callerName = callerUser.name || "A Camverz User";
 
@@ -506,27 +504,54 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
       } catch (e) {}
       if (inCall) continue;
 
-      const title = `🔴 Live Video Call Waiting!`;
-      const body = `${callerName} is searching right now. Tap to connect instantly!`;
+      // 1. DUAL CHANNEL - FAST PATH: Instant Socket.IO delivery if user is online right now (50ms latency)
+      try {
+        const targetSocketId = await redisModule.getUserSocket(candidate.id);
+        if (targetSocketId) {
+          io.to(targetSocketId).emit("match_broadcast", {
+            broadcastId,
+            callerId: callerUid,
+            callerName: callerName,
+            callerAvatar: callerUser.avatar || "av1",
+            callerGender: gen,
+            category: cat,
+            targetGender: candidate.gender,
+            targetVerified: candidate.verified ? "true" : "false",
+          });
+          console.log(`⚡ [Match Broadcast Socket] Instant notification sent to ${candidate.name} (${candidate.id})`);
+        }
+      } catch (sockErr) {
+        console.error("Error sending socket broadcast:", sockErr.message);
+      }
 
-      NotificationService.sendToToken(candidate.fcm_token, candidate.id, {
-        title,
-        body,
-        type: "match_broadcast",
-        channelId: "camverz_calls_v2",
-        highPriority: true,
-        sound: "default",
-        data: {
-          broadcastId,
-          callerId: callerUid,
-          callerName: callerName,
-          callerAvatar: callerUser.avatar || "av1",
-          callerGender: gen,
-          category: cat,
-          targetGender: candidate.gender,
-          targetVerified: candidate.verified ? "true" : "false",
-        },
-      }).catch(() => {});
+      // 2. DUAL CHANNEL - SLOW PATH: High-Priority FCM Push Notification (Wakes up backgrounded / locked devices)
+      if (candidate.fcm_token && candidate.fcm_token.trim()) {
+        const title = `🔴 Live Video Call Waiting!`;
+        const body = `${callerName} is searching right now. Tap to connect instantly!`;
+
+        NotificationService.sendToToken(candidate.fcm_token, candidate.id, {
+          title,
+          body,
+          type: "match_broadcast",
+          channelId: "camverz_calls_v2",
+          highPriority: true,
+          sound: "default",
+          data: {
+            broadcastId,
+            callerId: callerUid,
+            callerName: callerName,
+            callerAvatar: callerUser.avatar || "av1",
+            callerGender: gen,
+            category: cat,
+            targetGender: candidate.gender,
+            targetVerified: candidate.verified ? "true" : "false",
+          },
+        }).then(() => {
+          console.log(`🚀 [Match Broadcast Push] Sent to ${candidate.name} (${candidate.id})`);
+        }).catch((pushErr) => {
+          console.error(`❌ [Match Broadcast Push Failed] user ${candidate.id}:`, pushErr.message);
+        });
+      }
     }
   } catch (err) {
     console.error("Error in dispatchMatchBroadcast:", err);
@@ -992,7 +1017,7 @@ io.on("connection", (socket) => {
           } catch (botErr) {
             console.error("Level 3 Bot fallback error:", botErr);
           }
-        }, 7000);
+        }, 12000);
       }
     }
   });

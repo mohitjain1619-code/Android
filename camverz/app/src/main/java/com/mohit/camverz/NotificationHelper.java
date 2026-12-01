@@ -167,6 +167,55 @@ public class NotificationHelper {
         }
     }
 
+    public static void showIncomingBroadcastNotification(Context context, String broadcastId, String callerId, String callerName, String callerAvatar, String callerGender, String category, boolean targetVerified) {
+        if (context == null) return;
+        try {
+            createNotificationChannels(context);
+
+            Intent acceptIntent = new Intent(context, BroadcastCallAcceptActivity.class);
+            acceptIntent.putExtra("broadcastId", broadcastId);
+            acceptIntent.putExtra("callerId", callerId);
+            acceptIntent.putExtra("callerName", callerName);
+            acceptIntent.putExtra("callerAvatar", callerAvatar);
+            acceptIntent.putExtra("callerGender", callerGender);
+            acceptIntent.putExtra("category", category);
+            acceptIntent.putExtra("targetVerified", targetVerified ? "true" : "false");
+            acceptIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+            PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(context, INCOMING_CALL_NOTIFICATION_ID, acceptIntent, flags);
+
+            String title = "🔴 Live Video Call Waiting!";
+            String body = (callerName != null && !callerName.isEmpty() ? callerName : "Someone") + " is searching right now. Tap to connect instantly!";
+
+            androidx.core.app.NotificationCompat.Builder builder = new androidx.core.app.NotificationCompat.Builder(context, CHANNEL_CALLS)
+                    .setSmallIcon(R.drawable.ic_notification_camverz)
+                    .setContentTitle(title)
+                    .setContentText(body)
+                    .setPriority(androidx.core.app.NotificationCompat.PRIORITY_MAX)
+                    .setCategory(androidx.core.app.NotificationCompat.CATEGORY_CALL)
+                    .setAutoCancel(true)
+                    .setOngoing(true)
+                    .setContentIntent(fullScreenPendingIntent)
+                    .setFullScreenIntent(fullScreenPendingIntent, true)
+                    .setColor(androidx.core.content.ContextCompat.getColor(context, R.color.accent_primary));
+
+            android.graphics.Bitmap appLogo = android.graphics.BitmapFactory.decodeResource(context.getResources(), R.drawable.ic_app_logo);
+            if (appLogo != null) {
+                builder.setLargeIcon(appLogo);
+            }
+
+            androidx.core.app.NotificationManagerCompat manager = androidx.core.app.NotificationManagerCompat.from(context);
+            manager.notify(INCOMING_CALL_NOTIFICATION_ID, builder.build());
+
+            // Start ringing & vibration
+            CallRingtoneManager.getInstance().startIncomingRinging(context);
+            Log.d(TAG, "📢 Dispatched heads-up match broadcast notification for caller: " + callerName);
+        } catch (Exception e) {
+            Log.e(TAG, "Error displaying broadcast notification", e);
+        }
+    }
+
     public static void cancelIncomingCallNotification(Context context) {
         if (context == null) return;
         try {
