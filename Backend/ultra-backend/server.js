@@ -403,15 +403,15 @@ app.get("/api/webrtc/ice", (req, res) => {
 // ============================================
 
 /**
- * Dispatch Push Notification Broadcast to eligible matching users
- * Respects orientation:
- * - lesbian: only girls looking for girls
- * - gay: only boys looking for boys
- * - straight: opposite gender
+ * Dispatch Push Notification Broadcast to eligible matching REAL users
+ * Strictly ignores sex_preference of both caller and receivers — purely category + gender:
+ * - gay: ALL real male users
+ * - lesbian: ALL real female users
+ * - straight: ALL real opposite-gender users (male -> all females, female -> all males)
  */
 async function dispatchMatchBroadcast(callerUid, callerGender, category, callerSocketId) {
   try {
-    const callerUser = await queryOne("SELECT id, name, gender, avatar, sex_preference FROM users WHERE id = $1", [callerUid]);
+    const callerUser = await queryOne("SELECT id, name, gender, avatar FROM users WHERE id = $1", [callerUid]);
     if (!callerUser) return;
 
     // Cooldown: at most 1 broadcast per caller every 10s to avoid notification spam while supporting rapid testing
@@ -434,14 +434,17 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
       }
     } catch (e) {}
 
+    const gen = String(callerUser.gender || callerGender || "male").toLowerCase().trim();
+    const cat = String(category || "straight").toLowerCase().trim();
+
     const broadcastId = `bcast_${callerUid}_${Date.now()}`;
     const broadcastData = {
       broadcastId,
       callerId: callerUid,
       callerName: callerUser.name || "A Camverz User",
       callerAvatar: callerUser.avatar || "av1",
-      callerGender: (callerUser.gender || callerGender || "").toLowerCase(),
-      category: category,
+      callerGender: gen,
+      category: cat,
       createdAt: Date.now(),
       claimedBy: null,
       callerSocketId,
@@ -452,39 +455,47 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
       await redisModule.redis.set(`camverz:user_active_bcast:${callerUid}`, broadcastId, "EX", 30);
     }
 
-    const gen = (callerUser.gender || callerGender || "").toLowerCase();
-    const cat = (category || "").toLowerCase();
     let sqlCondition = "";
 
-    // Exact matching strategy as requested:
-    // 1. Gay search -> ONLY boys (all male users)
-    // 2. Lesbian search -> ONLY girls (all female users)
-    // 3. Straight search -> Opposite gender (Male caller -> all girls; Female caller -> all boys)
+    // Strictly gender-based matching (COMPLETELY ignores sex_preference of both caller and target):
+    // 1. Gay search -> ALL real male users
+    // 2. Lesbian search -> ALL real female users
+    // 3. Straight search -> ALL real opposite-gender users (Male -> all females; Female -> all males)
     if (cat === "lesbian") {
-      sqlCondition = `LOWER(gender) = 'female'`;
+      sqlCondition = `LOWER(TRIM(gender)) = 'female'`;
     } else if (cat === "gay") {
-      sqlCondition = `LOWER(gender) = 'male'`;
+      sqlCondition = `LOWER(TRIM(gender)) = 'male'`;
     } else {
       if (gen === "female") {
-        sqlCondition = `LOWER(gender) = 'male'`;
+        sqlCondition = `LOWER(TRIM(gender)) = 'male'`;
       } else {
-        sqlCondition = `LOWER(gender) = 'female'`;
+        sqlCondition = `LOWER(TRIM(gender)) = 'female'`;
       }
     }
 
-    console.log(`📡 [Match Broadcast] Caller ${callerUser.name} (${callerUid}) searching for [${cat}] (${gen}). Target rule: ${sqlCondition}`);
+    let onlineIds = [];
+    try {
+      if (redisModule && redisModule.redis) {
+        onlineIds = (await redisModule.redis.smembers("camverz:online")) || [];
+      }
+    } catch (e) {}
+
+    console.log(`📡 [Match Broadcast] Caller ${callerUser.name} (${callerUid}) searching [${cat}] (gender=${gen}). Target rule: ${sqlCondition} (ignoring sex_preference)`);
 
     const sql = `
       SELECT id, name, gender, verified, fcm_token
       FROM users
       WHERE id != $1
+        AND COALESCE(is_bot, false) = false
         AND ${sqlCondition}
-        AND (last_active_at IS NULL OR last_active_at > NOW() - INTERVAL '30 days')
-      ORDER BY last_active_at DESC NULLS LAST
-      LIMIT 100
+      ORDER BY
+        CASE WHEN id::text = ANY($2::text[]) THEN 0 ELSE 1 END,
+        CASE WHEN fcm_token IS NOT NULL AND TRIM(fcm_token) != '' THEN 0 ELSE 1 END,
+        last_active_at DESC NULLS LAST
+      LIMIT 500
     `;
 
-    const candidates = await query(sql, [callerUid]);
+    const candidates = await query(sql, [callerUid, onlineIds]);
     if (!candidates || !candidates.rows || candidates.rows.length === 0) {
       console.log(`ℹ️ No eligible candidate devices found for broadcast match (${cat}/${gen}) with rule (${sqlCondition})`);
       return;
@@ -660,6 +671,21 @@ async function handleBroadcastAccept(req, res) {
     callerSocket.peerUid = winnerId;
     callerSocket.currentRoom = roomName;
 
+    // Also clear any active search/bot timer on winner's socket if connected
+    try {
+      const winnerSocketId = await redisModule.getUserSocket(winnerId);
+      const winnerSocket = winnerSocketId ? io.sockets.sockets.get(winnerSocketId) : null;
+      if (winnerSocket) {
+        if (winnerSocket.botFallbackTimer) {
+          clearTimeout(winnerSocket.botFallbackTimer);
+          winnerSocket.botFallbackTimer = null;
+        }
+        winnerSocket.isSearching = false;
+        winnerSocket.peerUid = callerId;
+        winnerSocket.currentRoom = roomName;
+      }
+    } catch (e) {}
+
     console.log(`🎉 [Broadcast Match Success] ${winnerUser.name} (${winnerId}) accepted call from ${broadcast.callerName} (${callerId})`);
 
     // Notify caller socket
@@ -817,12 +843,16 @@ io.on("connection", (socket) => {
       }
     }
 
+    const normalizedGender = String(gender || "male").toLowerCase().trim();
+    const normalizedCategory = String(category || "straight").toLowerCase().trim();
+
     await redisModule.setUserOnline(uid, socket.id);
     await redisModule.removeFromQueue(uid);
+    query("UPDATE users SET last_active_at = NOW() WHERE id = $1", [uid]).catch(() => {});
 
-    console.log("➕ Queue request from user:", uid, "category:", category, "gender:", gender);
+    console.log("➕ Queue request from user:", uid, "category:", normalizedCategory, "gender:", normalizedGender);
 
-    const { myQueueKey, targetQueueKey } = redisModule.getQueueKeys(gender, category);
+    const { myQueueKey, targetQueueKey } = redisModule.getQueueKeys(normalizedGender, normalizedCategory);
     let matchFound = false;
     let peerId = null;
 
@@ -890,10 +920,10 @@ io.on("connection", (socket) => {
       if (s2) io.to(s2).emit("match-found", { peerId: uid });
     } else {
       // No match found, enqueue self
-      await redisModule.addToQueue(uid, gender, category);
+      await redisModule.addToQueue(uid, normalizedGender, normalizedCategory);
 
       // Trigger Instant Push Broadcast to active matching target users
-      dispatchMatchBroadcast(uid, gender, category, socket.id).catch((err) => {
+      dispatchMatchBroadcast(uid, normalizedGender, normalizedCategory, socket.id).catch((err) => {
         console.error("Match broadcast error:", err.message);
       });
 
@@ -933,23 +963,25 @@ io.on("connection", (socket) => {
               }
             }
 
-            // No real user available after 7.0s -> Trigger Level 3 Bot Fallback (Zero Search Drop-off)
-            const userRec = await queryOne("SELECT gender, sex_preference FROM users WHERE id = $1", [uid]);
-            const userGen = (userRec?.gender || gender || "male").toLowerCase();
-            const reqCategory = String(category || "").toLowerCase().trim();
-            const userPref = (reqCategory === "gay" || reqCategory === "lesbian")
-              ? reqCategory
-              : (userRec?.sex_preference || reqCategory || "straight").toLowerCase();
+            // No real user available after 12.0s -> Trigger Level 3 Bot Fallback (Zero Search Drop-off)
+            // Strictly uses requested category + caller gender (COMPLETELY ignores sex_preference)
+            const userRec = await queryOne("SELECT gender FROM users WHERE id = $1", [uid]);
+            const userGen = String(userRec?.gender || normalizedGender || "male").toLowerCase().trim();
+            const effectiveCategory = (normalizedCategory === "gay" || normalizedCategory === "lesbian")
+              ? normalizedCategory
+              : "straight";
 
-            const bots = await botEngagementService.getMatchingBots(userGen, userPref, 1);
+            const bots = await botEngagementService.getMatchingBots(userGen, effectiveCategory, 1);
             if (!bots || bots.length === 0) return;
             const bot = bots[0];
 
-            // Orientation-aware video selection:
-            // ONLY Gay Male or Straight Female are seeking a MALE -> Male Bot video clip (gay_straightgirls/Video_!.mp4)
-            const isGayMale = reqCategory === "gay" || userPref.includes("gay");
-            const isStraightGirl = userGen === "female" && (reqCategory === "straight" || userPref === "straight");
-            const seekingMale = isGayMale || isStraightGirl;
+            // Purely category + gender video selection (NO sex_preference check):
+            // - gay -> seeking male
+            // - lesbian -> seeking female
+            // - straight -> female seeks male, male seeks female
+            const isGaySearch = effectiveCategory === "gay";
+            const isStraightGirl = effectiveCategory === "straight" && userGen === "female";
+            const seekingMale = isGaySearch || isStraightGirl;
 
             if (seekingMale) {
               const chosen = await getNonRepeatingBotVideo(uid, "gay_straightgirls");
@@ -983,7 +1015,7 @@ io.on("connection", (socket) => {
               });
             } else {
               // Straight male or lesbian female seeking female:
-              const femaleCategory = userPref.includes("lesbian") ? "lesbian" : "straight_boys";
+              const femaleCategory = effectiveCategory === "lesbian" ? "lesbian" : "straight_boys";
               let chosen = await getNonRepeatingBotVideo(uid, femaleCategory);
               if (!chosen) {
                 chosen = await getNonRepeatingBotVideo(uid, "straightboys_lesbian");
@@ -1029,6 +1061,7 @@ io.on("connection", (socket) => {
       clearTimeout(socket.botFallbackTimer);
       socket.botFallbackTimer = null;
     }
+    cleanupUserBroadcast(uid).catch(() => {});
     socket.isSearching = false;
     socket.peerUid = null;
     socket.currentRoom = null;

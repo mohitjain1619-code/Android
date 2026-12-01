@@ -54,16 +54,18 @@ async function isUserOnline(uid) {
 const USER_QUEUE_KEY = "camverz:user_queue_key";
 
 function getQueueKeys(gender, category) {
+  const gen = String(gender || "").toLowerCase().trim();
+  const cat = String(category || "").toLowerCase().trim();
   let myQueueKey = "";
   let targetQueueKey = "";
 
-  if (category === "straight") {
-    myQueueKey = `camverz:queue:straight:${gender}`;
-    targetQueueKey = `camverz:queue:straight:${gender === "male" ? "female" : "male"}`;
-  } else if (category === "gay") {
+  if (cat === "straight") {
+    myQueueKey = `camverz:queue:straight:${gen}`;
+    targetQueueKey = `camverz:queue:straight:${gen === "male" ? "female" : "male"}`;
+  } else if (cat === "gay") {
     myQueueKey = "camverz:queue:gay";
     targetQueueKey = "camverz:queue:gay";
-  } else if (category === "lesbian") {
+  } else if (cat === "lesbian") {
     myQueueKey = "camverz:queue:lesbian";
     targetQueueKey = "camverz:queue:lesbian";
   } else {
