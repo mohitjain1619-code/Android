@@ -94,9 +94,25 @@ router.get("/:id/messages", async (req, res) => {
 
     const messages = await queryMany(sql, params);
 
+    // Defensive filter: Never return leaked AI thought/monologue messages to any client
+    const safeMessages = messages.filter((m) => {
+      const t = (m.text || "").toLowerCase();
+      if (
+        t.includes("the user is asking") ||
+        t.includes("i need to respond as") ||
+        t.includes("the prompt allows") ||
+        t.includes("dirty talk without judgment") ||
+        t.includes("chain of thought") ||
+        t.includes("internal thought")
+      ) {
+        return false;
+      }
+      return true;
+    });
+
     return res.json({
       ok: true,
-      messages: messages.reverse().map((m) => ({
+      messages: safeMessages.reverse().map((m) => ({
         id: m.id,
         chatId: m.chat_id,
         senderId: m.sender_id,
