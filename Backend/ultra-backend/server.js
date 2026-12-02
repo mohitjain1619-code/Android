@@ -11,7 +11,7 @@ const helmet = require("helmet");
 const rateLimit = require("express-rate-limit");
 
 // Config
-const { healthCheck: dbHealthCheck, query } = require("./src/config/database");
+const { healthCheck: dbHealthCheck, query, queryOne, queryMany } = require("./src/config/database");
 const redisModule = require("./src/config/redis");
 const { healthCheck: redisHealthCheck } = redisModule;
 
@@ -612,6 +612,13 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
     }
   } catch (err) {
     console.error("Error in dispatchMatchBroadcast:", err);
+    lastBroadcastDebug = {
+      at: new Date().toISOString(),
+      callerId: callerUid,
+      category,
+      status: "error",
+      error: err.message,
+    };
   }
 }
 
