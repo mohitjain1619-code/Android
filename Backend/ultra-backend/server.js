@@ -720,6 +720,11 @@ async function handleBroadcastAccept(req, res) {
       ? `${callerId}_${winnerId}`
       : `${winnerId}_${callerId}`;
 
+    // Clear any stale room state from a previous call between these two users so both enter cleanly
+    try {
+      await redisModule.deleteRoom(roomName);
+    } catch (e) {}
+
     callerSocket.isSearching = false;
     callerSocket.peerUid = winnerId;
     callerSocket.currentRoom = roomName;
@@ -803,15 +808,32 @@ async function logCallIfNeeded(room, state) {
 // ============================================
 // SOCKET EVENTS (Redis-backed)
 // ============================================
+// Grace timers for brief mobile network socket drops during active calls (prevents false disconnects)
+const pendingDisconnectTimers = new Map();
+
+function cancelPendingDisconnect(uid) {
+  if (!uid) return;
+  const existing = pendingDisconnectTimers.get(uid);
+  if (existing) {
+    clearTimeout(existing);
+    pendingDisconnectTimers.delete(uid);
+    console.log(`🔄 Cancelled pending disconnect grace timer for reconnected user: ${uid}`);
+  }
+}
+
 io.on("connection", (socket) => {
   console.log("🔥 Connected:", socket.id);
 
   // REGISTER USER
   socket.on("register-user", async ({ uid }) => {
+    if (!uid) return;
+    cancelPendingDisconnect(uid);
     socket.uid = uid; // Save on socket object for O(1) disconnect lookup
-    socket.isSearching = false;
-    socket.peerUid = null;
-    socket.currentRoom = null;
+    // Do NOT wipe socket.currentRoom / socket.peerUid if this socket is already inside an active call room
+    if (!socket.currentRoom) {
+      socket.isSearching = false;
+      socket.peerUid = null;
+    }
     await redisModule.setUserOnline(uid, socket.id);
     query("UPDATE users SET last_active_at = NOW() WHERE id = $1", [uid]).catch(() => { });
     console.log("✅ User registered:", uid, "→", socket.id);
@@ -1175,6 +1197,8 @@ io.on("connection", (socket) => {
   // CALL ROOM LOGIC (Redis-backed)
   // ============================================
   socket.on("join-call-room", async ({ room, uid }) => {
+    if (!room || !uid) return;
+    cancelPendingDisconnect(uid);
     socket.uid = uid; // Save on socket object for O(1) disconnect lookup
     socket.currentRoom = room; // Track current call room for O(1) room cleanup
     socket.isSearching = false; // Disable search mode
@@ -1186,6 +1210,21 @@ io.on("connection", (socket) => {
       state = { users: [], ready: false };
     }
 
+    // Prune any stale users from Redis state who are no longer actually in this socket room
+    const liveSocketsInRoom = io.sockets.adapter.rooms.get(room);
+    if (!state.users.includes(uid) && state.users.length >= 2) {
+      const liveUids = [];
+      if (liveSocketsInRoom) {
+        for (const sid of liveSocketsInRoom) {
+          const sObj = io.sockets.sockets.get(sid);
+          if (sObj && sObj.uid && !liveUids.includes(sObj.uid)) {
+            liveUids.push(sObj.uid);
+          }
+        }
+      }
+      state.users = state.users.filter((u) => liveUids.includes(u));
+    }
+
     // Guard: strictly enforce max 2 users per room to prevent accidental 3-way collisions
     if (!state.users.includes(uid)) {
       if (state.users.length >= 2) {
@@ -1194,6 +1233,12 @@ io.on("connection", (socket) => {
         return;
       }
       state.users.push(uid);
+    }
+
+    // Bind active peerUid from room participants
+    const otherUid = state.users.find((u) => u !== uid);
+    if (otherUid) {
+      socket.peerUid = otherUid;
     }
 
     await redisModule.setRoomState(room, state);
@@ -1456,6 +1501,16 @@ io.on("connection", (socket) => {
     }
 
     if (disconnectedUid) {
+      // CRITICAL GUARD: Check if this user already reconnected on a newer socket!
+      // Never let a stale/old socket disconnect wipe out the live user or kill their active call!
+      try {
+        const activeSocketId = await redisModule.getUserSocket(disconnectedUid);
+        if (activeSocketId && activeSocketId !== socket.id) {
+          console.log(`🛡️ Ignoring stale socket disconnect (${socket.id}) for ${disconnectedUid}; active socket is ${activeSocketId}`);
+          return;
+        }
+      } catch (e) {}
+
       cleanupUserBroadcast(disconnectedUid).catch(() => {});
       try {
         await redisModule.setUserOffline(disconnectedUid);
@@ -1498,45 +1553,72 @@ io.on("connection", (socket) => {
       } catch (e) { /* ignore */ }
     }
 
-    // Direct peer notify on disconnect (immediate fallback)
-    if (socket.peerUid) {
-      try {
-        const peerSocketId = await redisModule.getUserSocket(socket.peerUid);
-        if (peerSocketId) {
-          io.to(peerSocketId).emit("peer-disconnected", { uid: disconnectedUid });
-          io.to(peerSocketId).emit("match-cancelled");
-          // Reset peer status on the active peer's socket
-          const peerSocket = io.sockets.sockets.get(peerSocketId);
-          if (peerSocket) {
-            peerSocket.peerUid = null;
-            peerSocket.currentRoom = null;
-          }
-        }
-      } catch (err) {
-        console.error("Error notifying peer on disconnect:", err);
-      }
-    }
-
-    // Clean up rooms (O(1) room cleanup instead of O(M) rooms iteration)
+    const peerUidAtDisconnect = socket.peerUid;
     const currentRoom = socket.currentRoom;
-    if (disconnectedUid && currentRoom) {
-      try {
-        const state = await redisModule.getRoomState(currentRoom);
-        if (state && state.users.includes(disconnectedUid)) {
-          state.users = state.users.filter((u) => u !== disconnectedUid);
-          io.to(currentRoom).emit("peer-disconnected", { uid: disconnectedUid });
 
-          if (state.users.length === 0) {
-            await logCallIfNeeded(currentRoom, state);
-            await redisModule.deleteRoom(currentRoom);
-            console.log("🗑️ Room auto-deleted on disconnect:", currentRoom);
-          } else {
-            await redisModule.setRoomState(currentRoom, state);
+    const finalizeDisconnectCleanup = async () => {
+      if (disconnectedUid) {
+        pendingDisconnectTimers.delete(disconnectedUid);
+        // Re-verify user did NOT reconnect during the grace period
+        try {
+          const reconnectedSocketId = await redisModule.getUserSocket(disconnectedUid);
+          if (reconnectedSocketId && reconnectedSocketId !== socket.id) {
+            console.log(`✅ User ${disconnectedUid} reconnected during grace window (${reconnectedSocketId}); keeping call alive.`);
+            return;
           }
-        }
-      } catch (err) {
-        console.error("Error cleaning up room on disconnect:", err);
+        } catch (e) {}
       }
+
+      // Direct peer notify on confirmed disconnect
+      if (peerUidAtDisconnect) {
+        try {
+          const peerSocketId = await redisModule.getUserSocket(peerUidAtDisconnect);
+          if (peerSocketId) {
+            io.to(peerSocketId).emit("peer-disconnected", { uid: disconnectedUid });
+            io.to(peerSocketId).emit("match-cancelled");
+            const peerSocket = io.sockets.sockets.get(peerSocketId);
+            if (peerSocket) {
+              peerSocket.peerUid = null;
+              peerSocket.currentRoom = null;
+            }
+          }
+        } catch (err) {
+          console.error("Error notifying peer on disconnect:", err);
+        }
+      }
+
+      // Clean up rooms (O(1) room cleanup)
+      if (disconnectedUid && currentRoom) {
+        try {
+          const state = await redisModule.getRoomState(currentRoom);
+          if (state && state.users.includes(disconnectedUid)) {
+            state.users = state.users.filter((u) => u !== disconnectedUid);
+            io.to(currentRoom).emit("peer-disconnected", { uid: disconnectedUid });
+
+            if (state.users.length === 0) {
+              await logCallIfNeeded(currentRoom, state);
+              await redisModule.deleteRoom(currentRoom);
+              console.log("🗑️ Room auto-deleted on disconnect:", currentRoom);
+            } else {
+              await redisModule.setRoomState(currentRoom, state);
+            }
+          }
+        } catch (err) {
+          console.error("Error cleaning up room on disconnect:", err);
+        }
+      }
+    };
+
+    // If user was in a live call room, wait 4s grace period before dropping peer (absorbs brief mobile network blips)
+    if (disconnectedUid && (currentRoom || peerUidAtDisconnect)) {
+      cancelPendingDisconnect(disconnectedUid);
+      const graceTimer = setTimeout(() => {
+        finalizeDisconnectCleanup().catch((e) => console.error("Grace disconnect cleanup error:", e));
+      }, 4000);
+      pendingDisconnectTimers.set(disconnectedUid, graceTimer);
+      console.log(`⏳ Starting 4s reconnect grace window for ${disconnectedUid} (room: ${currentRoom || "pending"})`);
+    } else {
+      await finalizeDisconnectCleanup();
     }
 
     console.log("❌ Disconnected:", socket.id);

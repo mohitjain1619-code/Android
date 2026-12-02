@@ -100,6 +100,8 @@ public class CallActivity extends BaseActivity {
     private boolean isCameraSwitching = false;
     private boolean areControlsVisible = true;
     private boolean turnFallbackAttempted = false; // Track if TURN fallback was triggered
+    private volatile boolean isReconnectingIce = false; // Guard against CLOSED callback during TURN swap
+    private volatile boolean botVideoPrepared = false; // Guard against premature 0ms MediaPlayer completion
     private boolean isCaller = false;
     private boolean isPrivateCall = false;
     private boolean isVideoCall = true;
@@ -222,6 +224,7 @@ public class CallActivity extends BaseActivity {
     private String peerId, myUid, roomName;
     private String peerNameValue, peerAvatarUrl;
     private Socket socket;
+    private Emitter.Listener socketConnectListener;
     private Emitter.Listener peerReadyListener;
     private Emitter.Listener receiveOfferListener;
     private Emitter.Listener receiveAnswerListener;
@@ -619,28 +622,18 @@ public class CallActivity extends BaseActivity {
         setupViews();
         initWebRTC();
         setupSocket();
-        try {
-            JSONObject regObj = new JSONObject();
-            regObj.put("uid", myUid);
-            socket.emit("register-user", regObj);
-        } catch (Exception e) {
-            Log.e(TAG, "Error registering user on socket in CallActivity", e);
+        initPeerConnection();
+        if (socket != null && socket.connected()) {
+            emitRegisterAndJoinCallRoom();
+        } else if (socket != null) {
+            Log.d(TAG, "⏳ Socket not connected yet in CallActivity (cold start); waiting for EVENT_CONNECT to join room: " + roomName);
+            socket.connect();
         }
         if (isPrivateCall && isCaller) {
             sendStartPrivateCall();
         }
         if (isPrivateCall && !isCaller) {
             sendAcceptPrivateCall();
-        }
-        initPeerConnection();
-        try {
-            Log.d(TAG, "Emitting join-call-room for room: " + roomName);
-            JSONObject roomInfo = new JSONObject();
-            roomInfo.put("room", roomName);
-            roomInfo.put("uid", myUid);
-            socket.emit("join-call-room", roomInfo);
-        } catch (JSONException e) {
-            Log.e(TAG, "Error joining call room: " + e.getMessage());
         }
 
         // Route WebRTC call audio to Speakerphone or Earphones dynamically
@@ -677,7 +670,27 @@ public class CallActivity extends BaseActivity {
             if (connectionStatus != null) {
                 connectionStatus.setText("Connecting...");
             }
-            timeoutHandler.postDelayed(timeoutRunnable, 15000); // 15s connection timeout for callee
+            timeoutHandler.postDelayed(timeoutRunnable, 30000); // 30s connection timeout (covers cold start + TURN fallback)
+        }
+    }
+
+    private void emitRegisterAndJoinCallRoom() {
+        if (socket == null || callEnded || isBotCall) return;
+        try {
+            if (myUid != null && !myUid.isEmpty()) {
+                JSONObject regObj = new JSONObject();
+                regObj.put("uid", myUid);
+                socket.emit("register-user", regObj);
+            }
+            if (roomName != null && !roomName.isEmpty()) {
+                Log.d(TAG, "📤 Emitting join-call-room for room: " + roomName);
+                JSONObject roomInfo = new JSONObject();
+                roomInfo.put("room", roomName);
+                roomInfo.put("uid", myUid);
+                socket.emit("join-call-room", roomInfo);
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Error emitting register-user / join-call-room: " + e.getMessage());
         }
     }
 
@@ -734,8 +747,10 @@ public class CallActivity extends BaseActivity {
             if (remoteAvatarOverlay != null) remoteAvatarOverlay.setVisibility(View.GONE);
             botVideoView.setVisibility(View.VISIBLE);
 
+            botVideoPrepared = false;
             botVideoView.setOnPreparedListener(mp -> {
                 Log.d(TAG, "▶️ Bot video onPrepared callback fired!");
+                botVideoPrepared = true;
                 try {
                     mp.setLooping(false);
                     mp.setVolume(1.0f, 1.0f);
@@ -755,6 +770,10 @@ public class CallActivity extends BaseActivity {
             });
 
             botVideoView.setOnCompletionListener(mp -> {
+                if (!botVideoPrepared) {
+                    Log.w(TAG, "⚠️ Ignoring premature bot VideoView completion before prepared.");
+                    return;
+                }
                 Log.d(TAG, "⏹️ Bot video finished! Disconnecting call as other user ended.");
                 runOnUiThread(() -> {
                     Toast.makeText(CallActivity.this, "User disconnected the call", Toast.LENGTH_SHORT).show();
@@ -1019,6 +1038,10 @@ public class CallActivity extends BaseActivity {
                         disconnect();
                     }
                 } else if (s == PeerConnection.PeerConnectionState.CLOSED) {
+                    if (isReconnectingIce) {
+                        Log.d(TAG, "🔄 Ignoring CLOSED state during TURN fallback PeerConnection swap");
+                        return;
+                    }
                     disconnect();
                 }
             }
@@ -1200,8 +1223,15 @@ public class CallActivity extends BaseActivity {
             return;
         }
         if (peerConnection != null) {
-            peerConnection.close();
-            peerConnection.dispose();
+            isReconnectingIce = true;
+            try {
+                peerConnection.close();
+                peerConnection.dispose();
+            } catch (Exception e) {
+                Log.w(TAG, "Error closing old peerConnection during TURN swap: " + e.getMessage());
+            } finally {
+                peerConnection = null;
+            }
         }
 
         PeerConnection.RTCConfiguration rtcConfig = new PeerConnection.RTCConfiguration(iceServers);
@@ -1235,6 +1265,7 @@ public class CallActivity extends BaseActivity {
             @Override public void onConnectionChange(PeerConnection.PeerConnectionState s) {
                 Log.d(TAG, "reconnected peerConnection onConnectionChange: " + s);
                 if (s == PeerConnection.PeerConnectionState.CLOSED) {
+                    if (isReconnectingIce) return;
                     disconnect();
                 }
             }
@@ -1290,17 +1321,11 @@ public class CallActivity extends BaseActivity {
             peerConnection.addTrack(localAudioTrack, streamIds);
         }
 
-        try {
-            JSONObject roomInfo = new JSONObject();
-            roomInfo.put("room", roomName);
-            roomInfo.put("uid", myUid);
-            socket.emit("join-call-room", roomInfo);
-        } catch (JSONException e) {
-            Log.e(TAG, "Error rejoining call room after ICE refresh", e);
-        }
+        isReconnectingIce = false;
+        emitRegisterAndJoinCallRoom();
         if (!isPrivateCall || isCallAccepted) {
             timeoutHandler.removeCallbacks(timeoutRunnable);
-            timeoutHandler.postDelayed(timeoutRunnable, 15000);
+            timeoutHandler.postDelayed(timeoutRunnable, 25000);
         }
     }
     
@@ -1484,9 +1509,26 @@ public class CallActivity extends BaseActivity {
     private void setupSocket() {
         removeSocketListeners();
 
+        socketConnectListener = args -> {
+            Log.d(TAG, "🔌 Socket connected/reconnected in CallActivity; joining room: " + roomName);
+            emitRegisterAndJoinCallRoom();
+        };
+        socket.on(Socket.EVENT_CONNECT, socketConnectListener);
+
         peerReadyListener = args -> {
             timeoutHandler.removeCallbacks(timeoutRunnable);
-            if (isInitiator) createOffer();
+            if (isInitiator && peerConnection != null) {
+                PeerConnection.IceConnectionState iceState = peerConnection.iceConnectionState();
+                PeerConnection.SignalingState sigState = peerConnection.signalingState();
+                if ((iceState == PeerConnection.IceConnectionState.CONNECTED || iceState == PeerConnection.IceConnectionState.COMPLETED)
+                        && sigState == PeerConnection.SignalingState.STABLE) {
+                    Log.d(TAG, "✅ Ignoring redundant peer-ready; WebRTC already connected.");
+                    return;
+                }
+                if (sigState == PeerConnection.SignalingState.STABLE) {
+                    createOffer();
+                }
+            }
         };
         socket.on("peer-ready", peerReadyListener);
 
@@ -2530,6 +2572,7 @@ public class CallActivity extends BaseActivity {
 
     private void removeSocketListeners() {
         if (socket == null) return;
+        if (socketConnectListener != null) socket.off(Socket.EVENT_CONNECT, socketConnectListener);
         if (peerReadyListener != null) socket.off("peer-ready", peerReadyListener);
         if (receiveOfferListener != null) socket.off("receive-offer", receiveOfferListener);
         if (receiveAnswerListener != null) socket.off("receive-answer", receiveAnswerListener);
@@ -2545,6 +2588,7 @@ public class CallActivity extends BaseActivity {
         if (peerDisconnectedListener != null) socket.off("peer-disconnected", peerDisconnectedListener);
         if (callControlListener != null) socket.off("call-control", callControlListener);
 
+        socketConnectListener = null;
         peerReadyListener = null;
         receiveOfferListener = null;
         receiveAnswerListener = null;

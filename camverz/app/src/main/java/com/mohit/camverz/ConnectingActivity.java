@@ -436,6 +436,7 @@ public class ConnectingActivity extends BaseActivity {
 
                 runOnUiThread(() -> {
                     isWaiting = false;
+                    matchAccepted = true;
                     stopQueueHeartbeat();
                     matchedPeerId = peerId;
                     startMatchTransitionCountdown(peerId, peerName, peerAvatar, isBotCall, botVideoUrl, botAssetPath);
@@ -461,8 +462,8 @@ public class ConnectingActivity extends BaseActivity {
             if (isFinishing() || isDestroyed()) return;
             transitionToCall(peerId, peerName, peerAvatar, isBotCall, botVideoUrl, botAssetPath);
         };
-        // 1.5s delay gives enough time for match state feedback and for native ad impression to register
-        countdownHandler.postDelayed(countdownRunnable, 1500);
+        // Fast 300ms transition for real matches so caller joins WebRTC room immediately with broadcast acceptor
+        countdownHandler.postDelayed(countdownRunnable, isBotCall ? 1500 : 300);
     }
 
     private void transitionToCall(String peerId, String peerName, String peerAvatar, boolean isBotCall, String botVideoUrl, String botAssetPath) {
