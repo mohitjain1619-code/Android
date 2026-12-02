@@ -111,7 +111,37 @@ public class NotificationHelper {
         }
     }
 
+    private static final int REQUEST_CODE_MUTE = 9901;
+    private static final int REQUEST_CODE_DECLINE = 9902;
+
+    private static PendingIntent createCallActionPendingIntent(Context context, String action, int requestCode,
+                                                               boolean isPrivateCall, String broadcastId,
+                                                               String callerId, String callerName,
+                                                               String callerAvatar, String callerGender,
+                                                               String category, boolean targetVerified,
+                                                               boolean isVideo, String roomName) {
+        Intent actionIntent = new Intent(context, CallNotificationActionReceiver.class);
+        actionIntent.setAction(action);
+        actionIntent.putExtra("isPrivateCall", isPrivateCall);
+        if (broadcastId != null) actionIntent.putExtra("broadcastId", broadcastId);
+        if (callerId != null) actionIntent.putExtra("callerId", callerId);
+        if (callerName != null) actionIntent.putExtra("callerName", callerName);
+        if (callerAvatar != null) actionIntent.putExtra("callerAvatar", callerAvatar);
+        if (callerGender != null) actionIntent.putExtra("callerGender", callerGender);
+        if (category != null) actionIntent.putExtra("category", category);
+        actionIntent.putExtra("targetVerified", targetVerified);
+        actionIntent.putExtra("isVideoCall", isVideo);
+        if (roomName != null) actionIntent.putExtra("roomName", roomName);
+
+        int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+        return PendingIntent.getBroadcast(context, requestCode, actionIntent, flags);
+    }
+
     public static void showIncomingCallNotification(Context context, String callerId, String callerName, String callerAvatar, boolean isVideo, String roomName) {
+        showIncomingCallNotificationInternal(context, callerId, callerName, callerAvatar, isVideo, roomName, false);
+    }
+
+    private static void showIncomingCallNotificationInternal(Context context, String callerId, String callerName, String callerAvatar, boolean isVideo, String roomName, boolean muted) {
         if (context == null) return;
         try {
             createNotificationChannels(context);
@@ -135,8 +165,17 @@ public class NotificationHelper {
             int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
             PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(context, INCOMING_CALL_NOTIFICATION_ID, callIntent, flags);
 
+            PendingIntent mutePendingIntent = createCallActionPendingIntent(
+                    context, CallNotificationActionReceiver.ACTION_MUTE_CALL, REQUEST_CODE_MUTE,
+                    true, null, callerId, callerName, callerAvatar, null, null, true, isVideo, roomName
+            );
+            PendingIntent declinePendingIntent = createCallActionPendingIntent(
+                    context, CallNotificationActionReceiver.ACTION_DECLINE_CALL, REQUEST_CODE_DECLINE,
+                    true, null, callerId, callerName, callerAvatar, null, null, true, isVideo, roomName
+            );
+
             String callType = isVideo ? "Video Call" : "Voice Call";
-            String title = "Incoming " + callType;
+            String title = muted ? "🔇 Muted " + callType : "Incoming " + callType;
             String body = (callerName != null && !callerName.isEmpty() ? callerName : "Someone") + " is calling you...";
 
             androidx.core.app.NotificationCompat.Builder builder = new androidx.core.app.NotificationCompat.Builder(context, CHANNEL_CALLS)
@@ -145,11 +184,21 @@ public class NotificationHelper {
                     .setContentText(body)
                     .setPriority(androidx.core.app.NotificationCompat.PRIORITY_MAX)
                     .setCategory(androidx.core.app.NotificationCompat.CATEGORY_CALL)
+                    .setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC)
                     .setAutoCancel(true)
-                    .setOngoing(true)
+                    .setOngoing(false)
+                    .setSilent(muted)
+                    .setOnlyAlertOnce(muted)
                     .setContentIntent(fullScreenPendingIntent)
-                    .setFullScreenIntent(fullScreenPendingIntent, true)
+                    .setDeleteIntent(declinePendingIntent)
+                    .addAction(R.drawable.ic_notification_camverz, "Answer", fullScreenPendingIntent)
                     .setColor(androidx.core.content.ContextCompat.getColor(context, R.color.accent_primary));
+
+            if (!muted) {
+                builder.setFullScreenIntent(fullScreenPendingIntent, true);
+                builder.addAction(android.R.drawable.ic_lock_silent_mode, "Mute", mutePendingIntent);
+            }
+            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cut", declinePendingIntent);
 
             android.graphics.Bitmap appLogo = android.graphics.BitmapFactory.decodeResource(context.getResources(), R.drawable.ic_app_logo);
             if (appLogo != null) {
@@ -159,9 +208,12 @@ public class NotificationHelper {
             androidx.core.app.NotificationManagerCompat manager = androidx.core.app.NotificationManagerCompat.from(context);
             manager.notify(INCOMING_CALL_NOTIFICATION_ID, builder.build());
 
-            // Start ringing & vibration
-            CallRingtoneManager.getInstance().startIncomingRinging(context);
-            Log.d(TAG, "📲 Dispatched heads-up incoming call notification for caller: " + callerId);
+            if (!muted) {
+                CallRingtoneManager.getInstance().startIncomingRinging(context);
+            }
+            Log.d(TAG, "📲 Dispatched incoming call notification (muted=" + muted + ") for caller: " + callerId);
+        } catch (SecurityException se) {
+            Log.e(TAG, "POST_NOTIFICATIONS permission not granted: " + se.getMessage());
         } catch (Exception e) {
             Log.e(TAG, "Error displaying incoming call notification", e);
         }
@@ -172,18 +224,22 @@ public class NotificationHelper {
 
     public static void showIncomingBroadcastNotification(Context context, String broadcastId, String callerId, String callerName, String callerAvatar, String callerGender, String category, boolean targetVerified) {
         if (context == null) return;
-        try {
-            // Deduplicate dual-channel (Socket.IO + FCM) delivery for the same broadcastId
-            long now = System.currentTimeMillis();
-            if (broadcastId != null && !broadcastId.isEmpty()
-                    && broadcastId.equals(lastBroadcastId)
-                    && (now - lastBroadcastShownAt) < 15000L) {
-                Log.d(TAG, "⚡ Skipping duplicate match_broadcast notification for id: " + broadcastId);
-                return;
-            }
-            lastBroadcastId = broadcastId;
-            lastBroadcastShownAt = now;
+        // Deduplicate dual-channel (Socket.IO + FCM) delivery for the same broadcastId
+        long now = System.currentTimeMillis();
+        if (broadcastId != null && !broadcastId.isEmpty()
+                && broadcastId.equals(lastBroadcastId)
+                && (now - lastBroadcastShownAt) < 15000L) {
+            Log.d(TAG, "⚡ Skipping duplicate match_broadcast notification for id: " + broadcastId);
+            return;
+        }
+        lastBroadcastId = broadcastId;
+        lastBroadcastShownAt = now;
+        showIncomingBroadcastNotificationInternal(context, broadcastId, callerId, callerName, callerAvatar, callerGender, category, targetVerified, false);
+    }
 
+    private static void showIncomingBroadcastNotificationInternal(Context context, String broadcastId, String callerId, String callerName, String callerAvatar, String callerGender, String category, boolean targetVerified, boolean muted) {
+        if (context == null) return;
+        try {
             createNotificationChannels(context);
 
             Intent acceptIntent = new Intent(context, BroadcastCallAcceptActivity.class);
@@ -199,7 +255,16 @@ public class NotificationHelper {
             int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
             PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(context, INCOMING_CALL_NOTIFICATION_ID, acceptIntent, flags);
 
-            String title = "🔴 Live Video Call Waiting!";
+            PendingIntent mutePendingIntent = createCallActionPendingIntent(
+                    context, CallNotificationActionReceiver.ACTION_MUTE_CALL, REQUEST_CODE_MUTE,
+                    false, broadcastId, callerId, callerName, callerAvatar, callerGender, category, targetVerified, true, null
+            );
+            PendingIntent declinePendingIntent = createCallActionPendingIntent(
+                    context, CallNotificationActionReceiver.ACTION_DECLINE_CALL, REQUEST_CODE_DECLINE,
+                    false, broadcastId, callerId, callerName, callerAvatar, callerGender, category, targetVerified, true, null
+            );
+
+            String title = muted ? "🔇 Muted • Live Video Call Waiting" : "🔴 Live Video Call Waiting!";
             String body = (callerName != null && !callerName.isEmpty() ? callerName : "Someone") + " is searching right now. Tap to connect instantly!";
 
             androidx.core.app.NotificationCompat.Builder builder = new androidx.core.app.NotificationCompat.Builder(context, CHANNEL_CALLS)
@@ -210,12 +275,20 @@ public class NotificationHelper {
                     .setCategory(androidx.core.app.NotificationCompat.CATEGORY_CALL)
                     .setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC)
                     .setAutoCancel(true)
-                    .setOngoing(true)
+                    .setOngoing(false)
+                    .setSilent(muted)
+                    .setOnlyAlertOnce(muted)
                     .setTimeoutAfter(15000)
                     .setContentIntent(fullScreenPendingIntent)
-                    .setFullScreenIntent(fullScreenPendingIntent, true)
-                    .addAction(R.drawable.ic_notification_camverz, "Answer Now", fullScreenPendingIntent)
+                    .setDeleteIntent(declinePendingIntent)
+                    .addAction(R.drawable.ic_notification_camverz, "Answer", fullScreenPendingIntent)
                     .setColor(androidx.core.content.ContextCompat.getColor(context, R.color.accent_primary));
+
+            if (!muted) {
+                builder.setFullScreenIntent(fullScreenPendingIntent, true);
+                builder.addAction(android.R.drawable.ic_lock_silent_mode, "Mute", mutePendingIntent);
+            }
+            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cut", declinePendingIntent);
 
             android.graphics.Bitmap appLogo = android.graphics.BitmapFactory.decodeResource(context.getResources(), R.drawable.ic_app_logo);
             if (appLogo != null) {
@@ -225,13 +298,46 @@ public class NotificationHelper {
             androidx.core.app.NotificationManagerCompat manager = androidx.core.app.NotificationManagerCompat.from(context);
             manager.notify(INCOMING_CALL_NOTIFICATION_ID, builder.build());
 
-            // Start ringing & vibration
-            CallRingtoneManager.getInstance().startIncomingRinging(context);
-            Log.d(TAG, "📢 Dispatched heads-up match broadcast notification for caller: " + callerName);
+            if (!muted) {
+                CallRingtoneManager.getInstance().startIncomingRinging(context);
+            }
+            Log.d(TAG, "📢 Dispatched match broadcast notification (muted=" + muted + ") for caller: " + callerName);
         } catch (SecurityException se) {
             Log.e(TAG, "POST_NOTIFICATIONS permission not granted on this device/profile: " + se.getMessage());
         } catch (Exception e) {
             Log.e(TAG, "Error displaying broadcast notification", e);
+        }
+    }
+
+    public static void muteIncomingCallNotification(Context context, Intent actionIntent) {
+        if (context == null) return;
+        try {
+            CallRingtoneManager.getInstance().stop();
+            // Cancel first to silence any active Android notification channel sound immediately
+            NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.cancel(INCOMING_CALL_NOTIFICATION_ID);
+            }
+            if (actionIntent == null) return;
+            boolean isPrivateCall = actionIntent.getBooleanExtra("isPrivateCall", false);
+            String callerId = actionIntent.getStringExtra("callerId");
+            String callerName = actionIntent.getStringExtra("callerName");
+            String callerAvatar = actionIntent.getStringExtra("callerAvatar");
+
+            if (isPrivateCall) {
+                boolean isVideo = actionIntent.getBooleanExtra("isVideoCall", true);
+                String roomName = actionIntent.getStringExtra("roomName");
+                showIncomingCallNotificationInternal(context, callerId, callerName, callerAvatar, isVideo, roomName, true);
+            } else {
+                String broadcastId = actionIntent.getStringExtra("broadcastId");
+                String callerGender = actionIntent.getStringExtra("callerGender");
+                String category = actionIntent.getStringExtra("category");
+                boolean targetVerified = actionIntent.getBooleanExtra("targetVerified", false);
+                showIncomingBroadcastNotificationInternal(context, broadcastId, callerId, callerName, callerAvatar, callerGender, category, targetVerified, true);
+            }
+            Log.d(TAG, "🔇 Incoming call notification muted cleanly");
+        } catch (Exception e) {
+            Log.e(TAG, "Error muting incoming call notification", e);
         }
     }
 

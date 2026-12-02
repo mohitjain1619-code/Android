@@ -85,8 +85,20 @@ public class CamverzFirebaseMessagingService extends FirebaseMessagingService {
                 return;
             }
 
-            if ("call".equalsIgnoreCase(type) && isCallScreenActive) {
-                Log.d(TAG, "User currently in an active call. Suppressing incoming call push.");
+            if ("call".equalsIgnoreCase(type)) {
+                if (isCallScreenActive) {
+                    Log.d(TAG, "User currently in an active call. Suppressing incoming call push.");
+                    return;
+                }
+                String callerId = data.containsKey("callerId") ? data.get("callerId") : data.get("targetUserId");
+                if (callerId == null) callerId = data.get("peer");
+                String callerName = data.containsKey("callerName") ? data.get("callerName") : data.get("targetUserName");
+                String callerAvatar = data.containsKey("callerAvatar") ? data.get("callerAvatar") : data.get("targetUserAvatar");
+                String room = data.containsKey("roomName") ? data.get("roomName") : data.get("room");
+                boolean isVideo = true;
+                if (data.containsKey("isVideo")) isVideo = Boolean.parseBoolean(data.get("isVideo"));
+                if (data.containsKey("isVideoCall")) isVideo = Boolean.parseBoolean(data.get("isVideoCall"));
+                NotificationHelper.showIncomingCallNotification(this, callerId, callerName, callerAvatar, isVideo, room);
                 return;
             }
 
