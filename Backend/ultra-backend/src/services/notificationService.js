@@ -171,37 +171,63 @@ class NotificationService {
         }
       }
 
-      const message = {
-        token: token,
-        notification: {
-          title: title,
-          body: body,
-        },
-        data: stringifiedData,
-        android: {
-          priority: highPriority ? "high" : "normal",
-          notification: {
-            channelId: (channelId === "camverz_calls" || type === "call" || type === "match_broadcast") ? "camverz_calls_v2" : channelId,
-            sound: sound,
-            defaultSound: sound === "default",
-            defaultVibrateTimings: true,
-            icon: "ic_notification_camverz",
-            color: "#6366F1",
-            clickAction: "OPEN_CAMVERZ_NOTIFICATION",
+      const isCallPush =
+        type === "match_broadcast" ||
+        type === "call" ||
+        type === "call_cancelled" ||
+        type === "call_ended";
+
+      let message;
+      if (isCallPush) {
+        // HIGH-PRIORITY DATA-ONLY FCM FOR CALLS & MATCH BROADCASTS:
+        // Android ALWAYS wakes CamverzFirebaseMessagingService.onMessageReceived() even in background/doze/killed state,
+        // enabling PRIORITY_MAX heads-up banner, fullScreenIntent, and loud continuous CallRingtoneManager audio.
+        message = {
+          token: token,
+          data: stringifiedData,
+          android: {
+            priority: "high",
+            ttl: 20000,
           },
-        },
-      };
+        };
+      } else {
+        const androidNotification = {
+          channelId: channelId === "camverz_calls" ? "camverz_calls_v2" : channelId,
+          defaultVibrateTimings: true,
+          icon: "ic_notification_camverz",
+          color: "#6366F1",
+          clickAction: "OPEN_CAMVERZ_NOTIFICATION",
+        };
+        if (sound === "default" || !sound) {
+          androidNotification.defaultSound = true;
+        } else {
+          androidNotification.sound = sound;
+        }
+
+        message = {
+          token: token,
+          notification: {
+            title: title,
+            body: body,
+          },
+          data: stringifiedData,
+          android: {
+            priority: highPriority ? "high" : "normal",
+            notification: androidNotification,
+          },
+        };
+      }
 
       const response = await getMessaging().send(message);
-      console.log(`[FCM Success] Sent [${type}] to user ${userId} (ID: ${response})`);
+      console.log(`[FCM Success] Sent [${type}] (${isCallPush ? "data-only" : "notification"}) to user ${userId} (ID: ${response})`);
+      return { ok: true, messageId: response };
     } catch (err) {
       console.error(`[FCM Error] Failed sending to user ${userId}:`, err.code || err.message);
 
       // Dead token cleanup: if app was uninstalled or token expired, delete from DB
       if (
         err.code === "messaging/registration-token-not-registered" ||
-        err.code === "messaging/invalid-registration-token" ||
-        err.code === "messaging/invalid-argument"
+        err.code === "messaging/invalid-registration-token"
       ) {
         console.warn(`[FCM Cleanup] Removing stale token for user ${userId}`);
         try {
@@ -210,6 +236,7 @@ class NotificationService {
           console.error("Failed to clean dead token:", dbErr.message);
         }
       }
+      return { ok: false, error: err.code || err.message };
     }
   }
 

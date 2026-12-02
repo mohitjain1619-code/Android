@@ -61,7 +61,7 @@ public class BroadcastCallAcceptActivity extends BaseActivity {
     @Override
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        CallRingtoneManager.getInstance().stop();
+        NotificationHelper.cancelIncomingCallNotification(this);
         setContentView(R.layout.activity_broadcast_call_accept);
 
         initViews();

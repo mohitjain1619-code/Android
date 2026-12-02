@@ -109,6 +109,8 @@ app.get("/health", async (req, res) => {
   });
 });
 
+let lastBroadcastDebug = null;
+
 app.get("/api/notifications/debug-status", async (req, res) => {
   try {
     const firebaseOk = NotificationService.isInitialized();
@@ -123,6 +125,7 @@ app.get("/api/notifications/debug-status", async (req, res) => {
     `);
     res.json({
       firebaseInitialized: firebaseOk,
+      lastBroadcast: lastBroadcastDebug,
       recentUsers: fcmUsers.rows,
     });
   } catch (err) {
@@ -414,7 +417,7 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
     const callerUser = await queryOne("SELECT id, name, gender, avatar FROM users WHERE id = $1", [callerUid]);
     if (!callerUser) return;
 
-    // Cooldown: at most 1 broadcast per caller every 10s to avoid notification spam while supporting rapid testing
+    // Cooldown: at most 1 broadcast per caller every 3s to prevent double-emit spam while allowing rapid testing
     const cooldownKey = `camverz:bcast_cooldown:${callerUid}`;
     let inCooldown = false;
     try {
@@ -425,12 +428,18 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
     } catch (e) {}
     if (inCooldown) {
       console.log(`⏳ Match broadcast cooldown active for caller ${callerUid}`);
+      lastBroadcastDebug = {
+        at: new Date().toISOString(),
+        callerId: callerUid,
+        category,
+        status: "skipped_cooldown",
+      };
       return;
     }
 
     try {
       if (redisModule && redisModule.redis) {
-        await redisModule.redis.set(cooldownKey, "1", "EX", 10);
+        await redisModule.redis.set(cooldownKey, "1", "EX", 3);
       }
     } catch (e) {}
 
@@ -498,12 +507,35 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
     const candidates = await query(sql, [callerUid, onlineIds]);
     if (!candidates || !candidates.rows || candidates.rows.length === 0) {
       console.log(`ℹ️ No eligible candidate devices found for broadcast match (${cat}/${gen}) with rule (${sqlCondition})`);
+      lastBroadcastDebug = {
+        at: new Date().toISOString(),
+        callerId: callerUid,
+        callerGender: gen,
+        category: cat,
+        rule: sqlCondition,
+        status: "no_candidates",
+        candidateCount: 0,
+      };
       return;
     }
 
     console.log(`📢 [Match Broadcast] Dispatching to ${candidates.rows.length} candidate device(s) for caller ${callerUser.name} (${callerUid})`);
 
     const callerName = callerUser.name || "A Camverz User";
+    const debugStats = {
+      at: new Date().toISOString(),
+      broadcastId,
+      callerId: callerUid,
+      callerGender: gen,
+      category: cat,
+      rule: sqlCondition,
+      candidateCount: candidates.rows.length,
+      socketSent: 0,
+      fcmAttempted: 0,
+      fcmSucceeded: 0,
+      fcmErrors: [],
+    };
+    lastBroadcastDebug = debugStats;
 
     for (const candidate of candidates.rows) {
       let inCall = false;
@@ -529,16 +561,18 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
             targetGender: candidate.gender,
             targetVerified: candidate.verified ? "true" : "false",
           });
+          debugStats.socketSent++;
           console.log(`⚡ [Match Broadcast Socket] Instant notification sent to ${candidate.name} (${candidate.id})`);
         }
       } catch (sockErr) {
         console.error("Error sending socket broadcast:", sockErr.message);
       }
 
-      // 2. DUAL CHANNEL - SLOW PATH: High-Priority FCM Push Notification (Wakes up backgrounded / locked devices)
+      // 2. DUAL CHANNEL - SLOW PATH: High-Priority Data-Only FCM Push Notification (Wakes up backgrounded / locked / killed devices)
       if (candidate.fcm_token && candidate.fcm_token.trim()) {
         const title = `🔴 Live Video Call Waiting!`;
         const body = `${callerName} is searching right now. Tap to connect instantly!`;
+        debugStats.fcmAttempted++;
 
         NotificationService.sendToToken(candidate.fcm_token, candidate.id, {
           title,
@@ -557,9 +591,21 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
             targetGender: candidate.gender,
             targetVerified: candidate.verified ? "true" : "false",
           },
-        }).then(() => {
-          console.log(`🚀 [Match Broadcast Push] Sent to ${candidate.name} (${candidate.id})`);
+        }).then((res) => {
+          if (res && res.ok) {
+            debugStats.fcmSucceeded++;
+            console.log(`🚀 [Match Broadcast Push] Sent to ${candidate.name} (${candidate.id})`);
+          } else {
+            const errMsg = (res && res.error) || "unknown_fcm_error";
+            if (debugStats.fcmErrors.length < 10) {
+              debugStats.fcmErrors.push({ userId: candidate.id, error: errMsg });
+            }
+            console.error(`❌ [Match Broadcast Push Failed] user ${candidate.id}:`, errMsg);
+          }
         }).catch((pushErr) => {
+          if (debugStats.fcmErrors.length < 10) {
+            debugStats.fcmErrors.push({ userId: candidate.id, error: pushErr.message });
+          }
           console.error(`❌ [Match Broadcast Push Failed] user ${candidate.id}:`, pushErr.message);
         });
       }

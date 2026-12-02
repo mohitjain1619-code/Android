@@ -90,6 +90,26 @@ public class CamverzFirebaseMessagingService extends FirebaseMessagingService {
                 return;
             }
 
+            // 2b. MATCH BROADCAST FAST PATH: Handle directly via NotificationHelper (deduplicated with Socket.IO,
+            // zero Glide worker-thread crash, immediate heads-up call popup + loud ringtone + 15s auto-timeout)
+            if ("match_broadcast".equalsIgnoreCase(type)) {
+                if (isCallScreenActive) {
+                    Log.d(TAG, "User currently in an active call. Suppressing match_broadcast push.");
+                    return;
+                }
+                String broadcastId = data.get("broadcastId");
+                String callerId = data.get("callerId");
+                String callerName = data.get("callerName");
+                String callerAvatar = data.get("callerAvatar");
+                String callerGender = data.get("callerGender");
+                String broadcastCategory = data.get("category");
+                boolean targetVerified = "true".equalsIgnoreCase(data.get("targetVerified"));
+                NotificationHelper.showIncomingBroadcastNotification(
+                        this, broadcastId, callerId, callerName, callerAvatar, callerGender, broadcastCategory, targetVerified
+                );
+                return;
+            }
+
             // Ensure channels are created
             NotificationHelper.createNotificationChannels(this);
 
@@ -173,29 +193,20 @@ public class CamverzFirebaseMessagingService extends FirebaseMessagingService {
 
             if (avatarKey != null && !avatarKey.isEmpty()) {
                 if (avatarKey.startsWith("http://") || avatarKey.startsWith("https://")) {
-                    final int finalNotifId = notificationId;
-                    Glide.with(getApplicationContext())
-                            .asBitmap()
-                            .load(avatarKey)
-                            .circleCrop()
-                            .into(new CustomTarget<Bitmap>() {
-                                @Override
-                                public void onResourceReady(@NonNull Bitmap resource, @Nullable Transition<? super Bitmap> transition) {
-                                    builder.setLargeIcon(resource);
-                                    dispatchNotification(finalNotifId, builder.build());
-                                }
-
-                                @Override
-                                public void onLoadCleared(@Nullable Drawable placeholder) {
-                                    dispatchNotification(finalNotifId, builder.build());
-                                }
-
-                                @Override
-                                public void onLoadFailed(@Nullable Drawable errorDrawable) {
-                                    dispatchNotification(finalNotifId, builder.build());
-                                }
-                            });
-                    return;
+                    // Safe synchronous Glide fetch on FCM worker thread (calling Glide.into(CustomTarget) off main thread crashes!)
+                    try {
+                        Bitmap remoteAvatar = Glide.with(getApplicationContext())
+                                .asBitmap()
+                                .load(avatarKey)
+                                .circleCrop()
+                                .submit(128, 128)
+                                .get(1500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                        if (remoteAvatar != null) {
+                            builder.setLargeIcon(remoteAvatar);
+                        }
+                    } catch (Exception glideErr) {
+                        Log.w(TAG, "Avatar bitmap load skipped (using app logo): " + glideErr.getMessage());
+                    }
                 } else {
                     int localAvatarRes = AvatarHelper.resolveAvatarResId(getApplicationContext(), avatarKey);
                     if (localAvatarRes != 0) {

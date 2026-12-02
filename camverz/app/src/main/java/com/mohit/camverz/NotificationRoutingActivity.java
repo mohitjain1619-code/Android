@@ -88,10 +88,19 @@ public class NotificationRoutingActivity extends Activity {
 
                 boolean isVideo = true;
                 if (extras != null && extras.containsKey("isVideoCall")) {
-                    isVideo = extras.getBoolean("isVideoCall", true);
+                    Object rawVal = extras.get("isVideoCall");
+                    if (rawVal instanceof Boolean) {
+                        isVideo = (Boolean) rawVal;
+                    } else if (rawVal != null) {
+                        isVideo = Boolean.parseBoolean(String.valueOf(rawVal));
+                    }
                 } else if (extras != null && extras.containsKey("isVideo")) {
-                    String isVideoStr = extras.getString("isVideo");
-                    isVideo = isVideoStr == null || Boolean.parseBoolean(isVideoStr);
+                    Object rawVal = extras.get("isVideo");
+                    if (rawVal instanceof Boolean) {
+                        isVideo = (Boolean) rawVal;
+                    } else if (rawVal != null) {
+                        isVideo = Boolean.parseBoolean(String.valueOf(rawVal));
+                    }
                 }
 
                 targetIntent.putExtra("peer", peer);

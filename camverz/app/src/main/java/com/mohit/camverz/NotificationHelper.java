@@ -167,9 +167,23 @@ public class NotificationHelper {
         }
     }
 
+    private static volatile String lastBroadcastId = null;
+    private static volatile long lastBroadcastShownAt = 0L;
+
     public static void showIncomingBroadcastNotification(Context context, String broadcastId, String callerId, String callerName, String callerAvatar, String callerGender, String category, boolean targetVerified) {
         if (context == null) return;
         try {
+            // Deduplicate dual-channel (Socket.IO + FCM) delivery for the same broadcastId
+            long now = System.currentTimeMillis();
+            if (broadcastId != null && !broadcastId.isEmpty()
+                    && broadcastId.equals(lastBroadcastId)
+                    && (now - lastBroadcastShownAt) < 15000L) {
+                Log.d(TAG, "⚡ Skipping duplicate match_broadcast notification for id: " + broadcastId);
+                return;
+            }
+            lastBroadcastId = broadcastId;
+            lastBroadcastShownAt = now;
+
             createNotificationChannels(context);
 
             Intent acceptIntent = new Intent(context, BroadcastCallAcceptActivity.class);
@@ -194,10 +208,13 @@ public class NotificationHelper {
                     .setContentText(body)
                     .setPriority(androidx.core.app.NotificationCompat.PRIORITY_MAX)
                     .setCategory(androidx.core.app.NotificationCompat.CATEGORY_CALL)
+                    .setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC)
                     .setAutoCancel(true)
                     .setOngoing(true)
+                    .setTimeoutAfter(15000)
                     .setContentIntent(fullScreenPendingIntent)
                     .setFullScreenIntent(fullScreenPendingIntent, true)
+                    .addAction(R.drawable.ic_notification_camverz, "Answer Now", fullScreenPendingIntent)
                     .setColor(androidx.core.content.ContextCompat.getColor(context, R.color.accent_primary));
 
             android.graphics.Bitmap appLogo = android.graphics.BitmapFactory.decodeResource(context.getResources(), R.drawable.ic_app_logo);
@@ -211,6 +228,8 @@ public class NotificationHelper {
             // Start ringing & vibration
             CallRingtoneManager.getInstance().startIncomingRinging(context);
             Log.d(TAG, "📢 Dispatched heads-up match broadcast notification for caller: " + callerName);
+        } catch (SecurityException se) {
+            Log.e(TAG, "POST_NOTIFICATIONS permission not granted on this device/profile: " + se.getMessage());
         } catch (Exception e) {
             Log.e(TAG, "Error displaying broadcast notification", e);
         }
