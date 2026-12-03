@@ -62,12 +62,26 @@ public class BroadcastCallAcceptActivity extends BaseActivity {
     protected void onCreate(@Nullable Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         NotificationHelper.cancelIncomingCallNotification(this);
+        // Warm up Socket.IO in parallel while HTTP accept request runs (eliminates cold-start room join delay)
+        try {
+            SocketManager.getInstance();
+        } catch (Exception ignored) {}
         setContentView(R.layout.activity_broadcast_call_accept);
 
         initViews();
         extractIntentData();
         setupPulseAnimation();
 
+        checkVerificationAndProceed();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        NotificationHelper.cancelIncomingCallNotification(this);
+        isConnecting = false;
+        extractIntentData();
         checkVerificationAndProceed();
     }
 

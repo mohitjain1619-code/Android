@@ -162,15 +162,24 @@ public class NotificationHelper {
             callIntent.putExtra("roomName", roomName);
             callIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
 
+            // Cancel any previous (possibly muted) notification before posting a fresh ringing alert
+            if (!muted) {
+                try {
+                    NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm != null) nm.cancel(INCOMING_CALL_NOTIFICATION_ID);
+                } catch (Exception ignored) {}
+            }
+
+            int uniqueReqBase = (int) (System.currentTimeMillis() & 0x0FFFFFFF);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
-            PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(context, INCOMING_CALL_NOTIFICATION_ID, callIntent, flags);
+            PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(context, uniqueReqBase, callIntent, flags);
 
             PendingIntent mutePendingIntent = createCallActionPendingIntent(
-                    context, CallNotificationActionReceiver.ACTION_MUTE_CALL, REQUEST_CODE_MUTE,
+                    context, CallNotificationActionReceiver.ACTION_MUTE_CALL, uniqueReqBase + 1,
                     true, null, callerId, callerName, callerAvatar, null, null, true, isVideo, roomName
             );
             PendingIntent declinePendingIntent = createCallActionPendingIntent(
-                    context, CallNotificationActionReceiver.ACTION_DECLINE_CALL, REQUEST_CODE_DECLINE,
+                    context, CallNotificationActionReceiver.ACTION_DECLINE_CALL, uniqueReqBase + 2,
                     true, null, callerId, callerName, callerAvatar, null, null, true, isVideo, roomName
             );
 
@@ -252,15 +261,26 @@ public class NotificationHelper {
             acceptIntent.putExtra("targetVerified", targetVerified ? "true" : "false");
             acceptIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
 
+            // Cancel any previous (possibly muted) notification before posting a fresh ringing broadcast alert
+            if (!muted) {
+                try {
+                    NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+                    if (nm != null) nm.cancel(INCOMING_CALL_NOTIFICATION_ID);
+                } catch (Exception ignored) {}
+            }
+
+            int uniqueReqBase = broadcastId != null && !broadcastId.isEmpty()
+                    ? (Math.abs(broadcastId.hashCode()) & 0x0FFFFFFF)
+                    : (int) (System.currentTimeMillis() & 0x0FFFFFFF);
             int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
-            PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(context, INCOMING_CALL_NOTIFICATION_ID, acceptIntent, flags);
+            PendingIntent fullScreenPendingIntent = PendingIntent.getActivity(context, uniqueReqBase, acceptIntent, flags);
 
             PendingIntent mutePendingIntent = createCallActionPendingIntent(
-                    context, CallNotificationActionReceiver.ACTION_MUTE_CALL, REQUEST_CODE_MUTE,
+                    context, CallNotificationActionReceiver.ACTION_MUTE_CALL, uniqueReqBase + 1,
                     false, broadcastId, callerId, callerName, callerAvatar, callerGender, category, targetVerified, true, null
             );
             PendingIntent declinePendingIntent = createCallActionPendingIntent(
-                    context, CallNotificationActionReceiver.ACTION_DECLINE_CALL, REQUEST_CODE_DECLINE,
+                    context, CallNotificationActionReceiver.ACTION_DECLINE_CALL, uniqueReqBase + 2,
                     false, broadcastId, callerId, callerName, callerAvatar, callerGender, category, targetVerified, true, null
             );
 
@@ -278,7 +298,7 @@ public class NotificationHelper {
                     .setOngoing(false)
                     .setSilent(muted)
                     .setOnlyAlertOnce(muted)
-                    .setTimeoutAfter(15000)
+                    .setTimeoutAfter(20000)
                     .setContentIntent(fullScreenPendingIntent)
                     .setDeleteIntent(declinePendingIntent)
                     .addAction(R.drawable.ic_notification_camverz, "Answer", fullScreenPendingIntent)

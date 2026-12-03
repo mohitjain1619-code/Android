@@ -44,9 +44,19 @@ public class CallRingtoneManager {
      * Start incoming call ringing and vibration.
      */
     public synchronized void startIncomingRinging(Context context) {
-        if (context == null || isPlaying) return;
+        if (context == null) return;
         try {
-            stop(); // Clean slate
+            stop(); // Clean slate — always allow fresh incoming call to ring loudly
+
+            // Ensure AudioManager is not stuck in MODE_IN_COMMUNICATION from a previous call
+            try {
+                if (!CallManager.isCallActive()) {
+                    AudioManager am = (AudioManager) context.getApplicationContext().getSystemService(Context.AUDIO_SERVICE);
+                    if (am != null && am.getMode() != AudioManager.MODE_NORMAL) {
+                        am.setMode(AudioManager.MODE_NORMAL);
+                    }
+                }
+            } catch (Exception ignored) {}
 
             Uri ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
             if (ringtoneUri == null) {
@@ -131,10 +141,11 @@ public class CallRingtoneManager {
                 vibrator = null;
             }
 
-            isPlaying = false;
             Log.d(TAG, "🔕 Ringtone and vibration stopped cleanly");
         } catch (Exception e) {
             Log.e(TAG, "Error stopping ringtone: " + e.getMessage());
+        } finally {
+            isPlaying = false;
         }
     }
 

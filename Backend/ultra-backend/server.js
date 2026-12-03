@@ -110,6 +110,12 @@ app.get("/health", async (req, res) => {
 });
 
 let lastBroadcastDebug = null;
+let lastBroadcastAcceptDebug = null;
+const recentCallEvents = [];
+function logCallEvent(event, details = {}) {
+  recentCallEvents.push({ at: new Date().toISOString(), event, ...details });
+  if (recentCallEvents.length > 20) recentCallEvents.shift();
+}
 
 app.get("/api/notifications/debug-status", async (req, res) => {
   try {
@@ -126,6 +132,8 @@ app.get("/api/notifications/debug-status", async (req, res) => {
     res.json({
       firebaseInitialized: firebaseOk,
       lastBroadcast: lastBroadcastDebug,
+      lastBroadcastAccept: lastBroadcastAcceptDebug,
+      recentCallEvents,
       recentUsers: fcmUsers.rows,
     });
   } catch (err) {
@@ -668,6 +676,8 @@ async function handleBroadcastAccept(req, res) {
     const bcastKey = `camverz:match_broadcast:${broadcastId}`;
     const rawData = await redisModule.redis.get(bcastKey);
     if (!rawData) {
+      lastBroadcastAcceptDebug = { at: new Date().toISOString(), broadcastId, winnerId, status: 410, error: "expired" };
+      logCallEvent("broadcast_accept_410", { broadcastId, winnerId, reason: "expired" });
       return res.status(410).json({
         ok: false,
         error: "expired",
@@ -677,6 +687,7 @@ async function handleBroadcastAccept(req, res) {
 
     const broadcast = JSON.parse(rawData);
     if (broadcast.claimedBy) {
+      lastBroadcastAcceptDebug = { at: new Date().toISOString(), broadcastId, winnerId, status: 409, error: "already_claimed" };
       return res.status(409).json({
         ok: false,
         error: "already_claimed",
@@ -695,6 +706,18 @@ async function handleBroadcastAccept(req, res) {
 
     if (!callerSocket || !callerSocket.isSearching) {
       await redisModule.redis.del(bcastKey);
+      lastBroadcastAcceptDebug = {
+        at: new Date().toISOString(),
+        broadcastId,
+        winnerId,
+        callerId,
+        status: 410,
+        error: "caller_left",
+        callerOnline: !!callerSocket,
+        callerSearching: !!(callerSocket && callerSocket.isSearching),
+        callerRoom: callerSocket ? callerSocket.currentRoom : null,
+      };
+      logCallEvent("broadcast_accept_410", { broadcastId, winnerId, callerId, reason: "caller_left" });
       return res.status(410).json({
         ok: false,
         error: "caller_left",
@@ -745,6 +768,9 @@ async function handleBroadcastAccept(req, res) {
     } catch (e) {}
 
     console.log(`🎉 [Broadcast Match Success] ${winnerUser.name} (${winnerId}) accepted call from ${broadcast.callerName} (${callerId})`);
+    lastBroadcastAcceptDebug = { at: new Date().toISOString(), broadcastId, winnerId, callerId, roomName, status: 200 };
+    logCallEvent("broadcast_accept_200", { winnerId, callerId, roomName });
+    query("UPDATE users SET last_active_at = NOW() WHERE id = $1", [winnerId]).catch(() => {});
 
     // Notify caller socket
     callerSocket.emit("match-found", {
@@ -1124,7 +1150,7 @@ io.on("connection", (socket) => {
           } catch (botErr) {
             console.error("Level 3 Bot fallback error:", botErr);
           }
-        }, 12000);
+        }, 16000);
       }
     }
   });
@@ -1243,6 +1269,7 @@ io.on("connection", (socket) => {
 
     await redisModule.setRoomState(room, state);
     console.log("👥", uid, "joined", room);
+    logCallEvent("join_call_room", { uid, room, usersCount: state.users.length });
 
     // If both participants are in the room, notify ready status (auto-retry compatible)
     if (state.users.length === 2) {
@@ -1251,12 +1278,14 @@ io.on("connection", (socket) => {
       state.participants = [...state.users];
       await redisModule.setRoomState(room, state);
       console.log("⚡ Both ready in room:", room);
+      logCallEvent("peer_ready", { room });
       io.to(room).emit("peer-ready", { room });
     }
   });
 
   socket.on("leave-call-room", async ({ room, uid }) => {
     console.log("🚪", uid, "left room", room);
+    logCallEvent("leave_call_room", { uid, room });
     socket.currentRoom = null; // Clear room tracking
     socket.peerUid = null;
     socket.leave(room);

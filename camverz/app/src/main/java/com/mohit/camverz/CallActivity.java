@@ -628,6 +628,14 @@ public class CallActivity extends BaseActivity {
         } else if (socket != null) {
             Log.d(TAG, "⏳ Socket not connected yet in CallActivity (cold start); waiting for EVENT_CONNECT to join room: " + roomName);
             socket.connect();
+            // Force fresh reconnect if socket was stuck in background backoff after 2s
+            timeoutHandler.postDelayed(() -> {
+                if (!callEnded && !isBotCall && socket != null && !socket.connected()) {
+                    Log.w(TAG, "🔄 Forcing fresh Socket.IO reconnect in CallActivity...");
+                    socket.disconnect();
+                    socket.connect();
+                }
+            }, 2000);
         }
         if (isPrivateCall && isCaller) {
             sendStartPrivateCall();
@@ -1703,6 +1711,15 @@ public class CallActivity extends BaseActivity {
         }
 
         peerDisconnectedListener = args -> runOnUiThread(() -> {
+            try {
+                if (args != null && args.length > 0 && args[0] instanceof JSONObject) {
+                    String disconnectedUid = ((JSONObject) args[0]).optString("uid", "");
+                    if (myUid != null && myUid.equals(disconnectedUid)) {
+                        Log.d(TAG, "🛡️ Ignoring peer-disconnected event for self uid: " + disconnectedUid);
+                        return;
+                    }
+                }
+            } catch (Exception ignored) {}
             Toast.makeText(CallActivity.this, "Other user ended the call.", Toast.LENGTH_SHORT).show();
             disconnect();
         });
