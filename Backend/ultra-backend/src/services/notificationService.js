@@ -303,6 +303,81 @@ class NotificationService {
   }
 
   /**
+   * High-Scale Batch Dispatcher for Match Broadcasts (Data-Only High-Priority FCM)
+   * Uses Firebase sendEachForMulticast in chunks of 500 for 10 Lakh+ user scale,
+   * and automatically cleans up dead/uninstalled tokens.
+   */
+  static async sendMatchBroadcastBatch(targets, { title, body, data = {}, channelId = "camverz_calls_v2" }) {
+    if (!targets || targets.length === 0) {
+      return { attempted: 0, succeeded: 0, errors: [] };
+    }
+    if (!initFirebase()) {
+      console.log(`[FCM Mock Broadcast Batch] ${targets.length} targets: ${title}`);
+      return { attempted: targets.length, succeeded: 0, errors: ["firebase_not_initialized"] };
+    }
+
+    const stringifiedData = {
+      type: "match_broadcast",
+      title: String(title || ""),
+      body: String(body || ""),
+      channelId: String(channelId),
+      timestamp: String(Date.now()),
+    };
+    for (const [key, value] of Object.entries(data)) {
+      if (value !== undefined && value !== null) {
+        stringifiedData[key] = typeof value === "object" ? JSON.stringify(value) : String(value);
+      }
+    }
+
+    let succeeded = 0;
+    const errors = [];
+    const staleUserIds = [];
+    const CHUNK_SIZE = 500;
+
+    for (let i = 0; i < targets.length; i += CHUNK_SIZE) {
+      const chunk = targets.slice(i, i + CHUNK_SIZE);
+      const tokens = chunk.map((t) => t.fcm_token);
+      try {
+        const batchRes = await getMessaging().sendEachForMulticast({
+          tokens,
+          data: stringifiedData,
+          android: {
+            priority: "high",
+            ttl: 20000,
+          },
+        });
+        succeeded += batchRes.successCount || 0;
+        if (batchRes.responses) {
+          batchRes.responses.forEach((resp, idx) => {
+            if (!resp.success && resp.error) {
+              const code = resp.error.code || resp.error.message;
+              if (errors.length < 10) {
+                errors.push({ userId: chunk[idx].id, error: code });
+              }
+              if (
+                code === "messaging/registration-token-not-registered" ||
+                code === "messaging/invalid-registration-token"
+              ) {
+                staleUserIds.push(chunk[idx].id);
+              }
+            }
+          });
+        }
+      } catch (err) {
+        if (errors.length < 10) {
+          errors.push({ error: err.message });
+        }
+      }
+    }
+
+    if (staleUserIds.length > 0) {
+      query("UPDATE users SET fcm_token = NULL, fcm_updated_at = NOW() WHERE id = ANY($1::uuid[])", [staleUserIds]).catch(() => {});
+    }
+
+    return { attempted: targets.length, succeeded, errors };
+  }
+
+  /**
    * Broadcast to 10 Lakh+ Users via Google FCM Topic (Single API Call, Instant Delivery)
    * This is how Twitter, Instagram, and Telegram scale marketing/offers to millions.
    */

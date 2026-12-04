@@ -415,11 +415,25 @@ app.get("/api/webrtc/ice", (req, res) => {
 
 /**
  * Dispatch Push Notification Broadcast to eligible matching REAL users
- * Strictly ignores sex_preference of both caller and receivers — purely category + gender:
- * - gay: ALL real male users
- * - lesbian: ALL real female users
- * - straight: ALL real opposite-gender users (male -> all females, female -> all males)
+ * - Strictly gender + category (ignores sex_preference of both caller & receivers):
+ *   - gay: ALL real male users
+ *   - lesbian: ALL real female users
+ *   - straight: ALL real opposite-gender users (male -> female, female -> male)
+ * - Permutation / Rotation Rule (Per-Caller ConnectedSet):
+ *   - Excludes users already connected with THIS caller in this category until the whole eligible pool is covered, then auto-resets.
+ *   - Other callers can still notify those users independently.
+ * - Missed-Notification Short Cooldown:
+ *   - Notified users who did NOT connect get a 10-minute (600s) pair cooldown (not permanent), plus a 20s global anti-spam cooldown.
+ * - Active Call Skip:
+ *   - Skips anyone currently in a live call (active_call / call_session / active socket room).
+ * - 10 Lakh+ Scale:
+ *   - Cursor-based DB pagination + Redis pipeline filtering + controlled batch cap (60 per wave) + FCM multicast batching.
  */
+const MAX_BROADCAST_TARGETS_PER_WAVE = 60;
+const DB_SCAN_PAGE_SIZE = 250;
+const MISSED_PAIR_COOLDOWN_SEC = 600; // 10 minutes
+const GLOBAL_RECIPIENT_COOLDOWN_SEC = 20;
+
 async function dispatchMatchBroadcast(callerUid, callerGender, category, callerSocketId) {
   try {
     const callerUser = await queryOne("SELECT id, name, gender, avatar FROM users WHERE id = $1", [callerUid]);
@@ -475,9 +489,6 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
     let sqlCondition = "";
 
     // Strictly gender-based matching (COMPLETELY ignores sex_preference of both caller and target):
-    // 1. Gay search -> ALL real male users
-    // 2. Lesbian search -> ALL real female users
-    // 3. Straight search -> ALL real opposite-gender users (Male -> all females; Female -> all males)
     if (cat === "lesbian") {
       sqlCondition = `LOWER(TRIM(gender)) = 'female'`;
     } else if (cat === "gay") {
@@ -490,31 +501,97 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
       }
     }
 
-    let onlineIds = [];
-    try {
-      if (redisModule && redisModule.redis) {
-        onlineIds = (await redisModule.redis.smembers("camverz:online")) || [];
+    console.log(`📡 [Match Broadcast] Caller ${callerUser.name} (${callerUid}) searching [${cat}] (gender=${gen}). Target rule: ${sqlCondition}`);
+
+    let connectedSet = await redisModule.getConnectedSet(callerUid, cat);
+    let cursorOffset = await redisModule.getBroadcastCursor(callerUid, cat);
+    let poolResetTriggered = false;
+
+    const selectEligibleBatch = async (startOffset) => {
+      const selected = [];
+      let offset = startOffset;
+      let wrapped = false;
+      let totalNonBusyPoolRows = 0;
+
+      // Scan up to 3 pages (750 rows) per broadcast wave to collect up to MAX_BROADCAST_TARGETS_PER_WAVE eligible users
+      for (let page = 0; page < 3 && selected.length < MAX_BROADCAST_TARGETS_PER_WAVE; page++) {
+        const sql = `
+          SELECT id, name, gender, verified, fcm_token
+          FROM users
+          WHERE id != $1
+            AND COALESCE(is_bot, false) = false
+            AND ${sqlCondition}
+          ORDER BY
+            CASE WHEN fcm_token IS NOT NULL AND TRIM(fcm_token) != '' THEN 0 ELSE 1 END,
+            last_active_at DESC NULLS LAST,
+            id ASC
+          LIMIT $2 OFFSET $3
+        `;
+        const pageRes = await query(sql, [callerUid, DB_SCAN_PAGE_SIZE, offset]);
+        const rows = (pageRes && pageRes.rows) || [];
+
+        if (rows.length === 0) {
+          if (offset > 0 && !wrapped) {
+            offset = 0;
+            wrapped = true;
+            continue;
+          }
+          break;
+        }
+
+        const candidateIds = rows.map((r) => r.id);
+        const { activeCallMap, pairCdMap, recvCdMap, socketMap } = await redisModule.getBroadcastFilterState(callerUid, candidateIds);
+
+        for (const candidate of rows) {
+          // 1. Skip users already in a live call (active_call / call_session / live socket room)
+          if (activeCallMap.has(candidate.id)) continue;
+          const sid = socketMap[candidate.id];
+          if (sid) {
+            const targetSock = io.sockets.sockets.get(sid);
+            if (targetSock && (targetSock.currentRoom || targetSock.isSearching)) {
+              continue;
+            }
+          }
+
+          totalNonBusyPoolRows++;
+
+          // 2. Permutation rule: skip users already connected with THIS caller in this category
+          if (connectedSet.has(candidate.id)) continue;
+
+          // 3. Skip users on short missed-notification pair cooldown (10m) or global anti-spam cooldown (20s)
+          if (pairCdMap.has(candidate.id) || recvCdMap.has(candidate.id)) continue;
+
+          selected.push({ ...candidate, _socketId: sid || null });
+          if (selected.length >= MAX_BROADCAST_TARGETS_PER_WAVE) break;
+        }
+
+        if (rows.length < DB_SCAN_PAGE_SIZE) {
+          offset = 0;
+          if (wrapped) break;
+          wrapped = true;
+        } else {
+          offset += rows.length;
+        }
       }
-    } catch (e) {}
 
-    console.log(`📡 [Match Broadcast] Caller ${callerUser.name} (${callerUid}) searching [${cat}] (gender=${gen}). Target rule: ${sqlCondition} (ignoring sex_preference)`);
+      return { selected, nextOffset: offset, totalNonBusyPoolRows };
+    };
 
-    const sql = `
-      SELECT id, name, gender, verified, fcm_token
-      FROM users
-      WHERE id != $1
-        AND COALESCE(is_bot, false) = false
-        AND ${sqlCondition}
-      ORDER BY
-        CASE WHEN id::text = ANY($2::text[]) THEN 0 ELSE 1 END,
-        CASE WHEN fcm_token IS NOT NULL AND TRIM(fcm_token) != '' THEN 0 ELSE 1 END,
-        last_active_at DESC NULLS LAST
-      LIMIT 500
-    `;
+    let { selected: chosenCandidates, nextOffset, totalNonBusyPoolRows } = await selectEligibleBatch(cursorOffset);
 
-    const candidates = await query(sql, [callerUid, onlineIds]);
-    if (!candidates || !candidates.rows || candidates.rows.length === 0) {
-      console.log(`ℹ️ No eligible candidate devices found for broadcast match (${cat}/${gen}) with rule (${sqlCondition})`);
+    // Full-pool reset: if caller has connected with every non-busy user in the pool, reset connectedSet & start fresh!
+    if (chosenCandidates.length === 0 && connectedSet.size > 0 && totalNonBusyPoolRows > 0) {
+      console.log(`🔄 [Pool Exhausted Reset] Caller ${callerUid} (${cat}) covered all eligible users (${connectedSet.size}). Resetting connectedSet!`);
+      await redisModule.resetConnectedSet(callerUid, cat);
+      connectedSet = new Set();
+      poolResetTriggered = true;
+      ({ selected: chosenCandidates, nextOffset } = await selectEligibleBatch(0));
+    }
+
+    await redisModule.setBroadcastCursor(callerUid, cat, nextOffset);
+
+    if (!chosenCandidates || chosenCandidates.length === 0) {
+      console.log(`ℹ️ No eligible candidate devices found for broadcast match (${cat}/${gen}) after filters (connectedSet=${connectedSet.size})`);
       lastBroadcastDebug = {
         at: new Date().toISOString(),
         callerId: callerUid,
@@ -523,11 +600,13 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
         rule: sqlCondition,
         status: "no_candidates",
         candidateCount: 0,
+        connectedSetSize: connectedSet.size,
+        poolResetTriggered,
       };
       return;
     }
 
-    console.log(`📢 [Match Broadcast] Dispatching to ${candidates.rows.length} candidate device(s) for caller ${callerUser.name} (${callerUid})`);
+    console.log(`📢 [Match Broadcast] Dispatching to ${chosenCandidates.length} candidate(s) for ${callerUser.name} (${callerUid}) [connectedSkip=${connectedSet.size}, cursor=${nextOffset}]`);
 
     const callerName = callerUser.name || "A Camverz User";
     const debugStats = {
@@ -537,7 +616,9 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
       callerGender: gen,
       category: cat,
       rule: sqlCondition,
-      candidateCount: candidates.rows.length,
+      candidateCount: chosenCandidates.length,
+      connectedSetSize: connectedSet.size,
+      poolResetTriggered,
       socketSent: 0,
       fcmAttempted: 0,
       fcmSucceeded: 0,
@@ -545,21 +626,16 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
     };
     lastBroadcastDebug = debugStats;
 
-    for (const candidate of candidates.rows) {
-      let inCall = false;
-      try {
-        if (redisModule && redisModule.redis) {
-          const s = await redisModule.redis.get(`camverz:call_session:${candidate.id}`);
-          if (s) inCall = true;
-        }
-      } catch (e) {}
-      if (inCall) continue;
+    const notifiedIds = [];
+    const fcmTargets = [];
 
-      // 1. DUAL CHANNEL - FAST PATH: Instant Socket.IO delivery if user is online right now (50ms latency)
-      try {
-        const targetSocketId = await redisModule.getUserSocket(candidate.id);
-        if (targetSocketId) {
-          io.to(targetSocketId).emit("match_broadcast", {
+    for (const candidate of chosenCandidates) {
+      notifiedIds.push(candidate.id);
+
+      // 1. DUAL CHANNEL - FAST PATH: Instant Socket.IO delivery if user is online & idle
+      if (candidate._socketId) {
+        try {
+          io.to(candidate._socketId).emit("match_broadcast", {
             broadcastId,
             callerId: callerUid,
             callerName: callerName,
@@ -570,53 +646,51 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
             targetVerified: candidate.verified ? "true" : "false",
           });
           debugStats.socketSent++;
-          console.log(`⚡ [Match Broadcast Socket] Instant notification sent to ${candidate.name} (${candidate.id})`);
+        } catch (sockErr) {
+          console.error("Error sending socket broadcast:", sockErr.message);
         }
-      } catch (sockErr) {
-        console.error("Error sending socket broadcast:", sockErr.message);
       }
 
-      // 2. DUAL CHANNEL - SLOW PATH: High-Priority Data-Only FCM Push Notification (Wakes up backgrounded / locked / killed devices)
+      // 2. Collect FCM targets for single multicast batch
       if (candidate.fcm_token && candidate.fcm_token.trim()) {
-        const title = `🔴 Live Video Call Waiting!`;
-        const body = `${callerName} is searching right now. Tap to connect instantly!`;
-        debugStats.fcmAttempted++;
-
-        NotificationService.sendToToken(candidate.fcm_token, candidate.id, {
-          title,
-          body,
-          type: "match_broadcast",
-          channelId: "camverz_calls_v2",
-          highPriority: true,
-          sound: "default",
-          data: {
-            broadcastId,
-            callerId: callerUid,
-            callerName: callerName,
-            callerAvatar: callerUser.avatar || "av1",
-            callerGender: gen,
-            category: cat,
-            targetGender: candidate.gender,
-            targetVerified: candidate.verified ? "true" : "false",
-          },
-        }).then((res) => {
-          if (res && res.ok) {
-            debugStats.fcmSucceeded++;
-            console.log(`🚀 [Match Broadcast Push] Sent to ${candidate.name} (${candidate.id})`);
-          } else {
-            const errMsg = (res && res.error) || "unknown_fcm_error";
-            if (debugStats.fcmErrors.length < 10) {
-              debugStats.fcmErrors.push({ userId: candidate.id, error: errMsg });
-            }
-            console.error(`❌ [Match Broadcast Push Failed] user ${candidate.id}:`, errMsg);
-          }
-        }).catch((pushErr) => {
-          if (debugStats.fcmErrors.length < 10) {
-            debugStats.fcmErrors.push({ userId: candidate.id, error: pushErr.message });
-          }
-          console.error(`❌ [Match Broadcast Push Failed] user ${candidate.id}:`, pushErr.message);
-        });
+        fcmTargets.push(candidate);
       }
+    }
+
+    // Apply short missed-notification pair cooldown (10 min) + global anti-spam cooldown (20s)
+    redisModule.markBroadcastNotified(
+      callerUid,
+      notifiedIds,
+      MISSED_PAIR_COOLDOWN_SEC,
+      GLOBAL_RECIPIENT_COOLDOWN_SEC
+    ).catch(() => {});
+
+    // Dispatch all FCM pushes in 1 scalable multicast batch
+    if (fcmTargets.length > 0) {
+      const title = `🔴 Live Video Call Waiting!`;
+      const body = `${callerName} is searching right now. Tap to connect instantly!`;
+      debugStats.fcmAttempted = fcmTargets.length;
+
+      NotificationService.sendMatchBroadcastBatch(fcmTargets, {
+        title,
+        body,
+        channelId: "camverz_calls_v2",
+        data: {
+          broadcastId,
+          callerId: callerUid,
+          callerName: callerName,
+          callerAvatar: callerUser.avatar || "av1",
+          callerGender: gen,
+          category: cat,
+        },
+      }).then((batchRes) => {
+        debugStats.fcmSucceeded = batchRes.succeeded || 0;
+        debugStats.fcmErrors = batchRes.errors || [];
+        console.log(`🚀 [Match Broadcast Batch Push] Sent=${batchRes.succeeded}/${batchRes.attempted}`);
+      }).catch((pushErr) => {
+        debugStats.fcmErrors.push({ error: pushErr.message });
+        console.error(`❌ [Match Broadcast Batch Push Failed]:`, pushErr.message);
+      });
     }
   } catch (err) {
     console.error("Error in dispatchMatchBroadcast:", err);
@@ -738,6 +812,9 @@ async function handleBroadcastAccept(req, res) {
 
     await redisModule.removeFromQueue(callerId);
     await redisModule.removeFromQueue(winnerId);
+    await redisModule.markMatchConnected(callerId, winnerId, broadcast.category || "straight");
+    await redisModule.setUserInCall(callerId, roomName);
+    await redisModule.setUserInCall(winnerId, roomName);
 
     const roomName = callerId.localeCompare(winnerId) < 0
       ? `${callerId}_${winnerId}`
@@ -956,31 +1033,46 @@ io.on("connection", (socket) => {
     const { myQueueKey, targetQueueKey } = redisModule.getQueueKeys(normalizedGender, normalizedCategory);
     let matchFound = false;
     let peerId = null;
+    const skippedConnectedPeers = [];
 
-    // Try to pop a candidate from target queue atomically
-    while (true) {
-      peerId = await redisModule.popFromQueue(targetQueueKey);
-      if (!peerId) {
+    // Try to pop an unconnected candidate from target queue atomically (up to 10 tries before falling back)
+    for (let attempt = 0; attempt < 15; attempt++) {
+      const candidateId = await redisModule.popFromQueue(targetQueueKey);
+      if (!candidateId) {
         break; // Target queue is empty
       }
 
-      // Ignore self-popping in identical queues (e.g. gay/lesbian)
-      if (peerId === uid) {
+      if (candidateId === uid) {
         continue;
       }
 
-      // Verify candidate is still online & actively searching
-      const peerSocketId = await redisModule.getUserSocket(peerId);
+      const peerSocketId = await redisModule.getUserSocket(candidateId);
       if (peerSocketId) {
         const peerSocket = io.sockets.sockets.get(peerSocketId);
         if (peerSocket && peerSocket.isSearching === true) {
+          const alreadyConnected = await redisModule.isMatchConnected(uid, candidateId, normalizedCategory);
+          if (alreadyConnected) {
+            skippedConnectedPeers.push({ id: candidateId, gender: peerSocket.userGender || normalizedGender });
+            continue;
+          }
+          peerId = candidateId;
           matchFound = true;
-          break; // Found a valid matched user!
+          break; // Found a fresh unconnected user!
         }
       }
 
       // Discard invalid/stale/offline user and clean up their queue registry
-      await redisModule.removeFromQueue(peerId);
+      await redisModule.removeFromQueue(candidateId);
+    }
+
+    // Put skipped-but-searching peers back; if NO fresh peer was found, match with the first skipped real searching peer so nobody is stranded
+    if (!matchFound && skippedConnectedPeers.length > 0) {
+      const fallbackPeer = skippedConnectedPeers.shift();
+      peerId = fallbackPeer.id;
+      matchFound = true;
+    }
+    for (const skipped of skippedConnectedPeers) {
+      await redisModule.redis.sadd(targetQueueKey, skipped.id);
     }
 
     if (matchFound && peerId) {
@@ -1005,6 +1097,10 @@ io.on("connection", (socket) => {
       // Establish deterministic room name
       const room = uid.localeCompare(peerId) < 0 ? `${uid}_${peerId}` : `${peerId}_${uid}`;
 
+      await redisModule.markMatchConnected(uid, peerId, normalizedCategory);
+      await redisModule.setUserInCall(uid, room);
+      await redisModule.setUserInCall(peerId, room);
+
       // Bind states to socket objects immediately to prevent race conditions during transitions
       socket.isSearching = false;
       socket.peerUid = peerId;
@@ -1017,8 +1113,8 @@ io.on("connection", (socket) => {
       }
 
       console.log("💚 MATCH FOUND (Real Users):", uid, "<>", peerId);
-      if (s1) io.to(s1).emit("match-found", { peerId });
-      if (s2) io.to(s2).emit("match-found", { peerId: uid });
+      if (s1) io.to(s1).emit("match-found", { peerId, room });
+      if (s2) io.to(s2).emit("match-found", { peerId: uid, room });
     } else {
       // No match found, enqueue self
       await redisModule.addToQueue(uid, normalizedGender, normalizedCategory);
@@ -1050,6 +1146,9 @@ io.on("connection", (socket) => {
                 await redisModule.removeFromQueue(latePeerId);
                 await redisModule.removeFromQueue(uid);
                 const room = uid.localeCompare(latePeerId) < 0 ? `${uid}_${latePeerId}` : `${latePeerId}_${uid}`;
+                await redisModule.markMatchConnected(uid, latePeerId, normalizedCategory);
+                await redisModule.setUserInCall(uid, room);
+                await redisModule.setUserInCall(latePeerId, room);
                 socket.isSearching = false;
                 socket.peerUid = latePeerId;
                 socket.currentRoom = room;
@@ -1058,8 +1157,8 @@ io.on("connection", (socket) => {
                 latePeerSocket.currentRoom = room;
 
                 console.log("💚 REAL MATCH FOUND (late queue pop):", uid, "<>", latePeerId);
-                socket.emit("match-found", { peerId: latePeerId });
-                latePeerSocket.emit("match-found", { peerId: uid });
+                socket.emit("match-found", { peerId: latePeerId, room });
+                latePeerSocket.emit("match-found", { peerId: uid, room });
                 return;
               }
             }
@@ -1229,6 +1328,7 @@ io.on("connection", (socket) => {
     socket.currentRoom = room; // Track current call room for O(1) room cleanup
     socket.isSearching = false; // Disable search mode
     await redisModule.setUserOnline(uid, socket.id);
+    await redisModule.setUserInCall(uid, room);
     socket.join(room);
 
     let state = await redisModule.getRoomState(room);
@@ -1289,6 +1389,7 @@ io.on("connection", (socket) => {
     socket.currentRoom = null; // Clear room tracking
     socket.peerUid = null;
     socket.leave(room);
+    await redisModule.clearUserInCall(uid);
 
     // Notify peer that this user disconnected
     io.to(room).emit("peer-disconnected", { uid });
@@ -1616,7 +1717,10 @@ io.on("connection", (socket) => {
         }
       }
 
-      // Clean up rooms (O(1) room cleanup)
+      // Clean up rooms & active call state (O(1) room cleanup)
+      if (disconnectedUid) {
+        await redisModule.clearUserInCall(disconnectedUid).catch(() => {});
+      }
       if (disconnectedUid && currentRoom) {
         try {
           const state = await redisModule.getRoomState(currentRoom);

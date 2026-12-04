@@ -166,6 +166,124 @@ async function getAutologinUser(token) {
   return userId;
 }
 
+// ============================================
+// ACTIVE CALL & MATCH PERMUTATION / COOLDOWNS
+// ============================================
+const ACTIVE_CALL_PREFIX = "camverz:active_call:";
+const CONNECTED_SET_PREFIX = "camverz:match_connected:";
+const PAIR_COOLDOWN_PREFIX = "camverz:bcast_pair_cd:";
+const RECV_COOLDOWN_PREFIX = "camverz:bcast_recv_cd:";
+const CURSOR_PREFIX = "camverz:bcast_cursor:";
+
+async function setUserInCall(uid, room) {
+  if (!uid) return;
+  await redis.set(`${ACTIVE_CALL_PREFIX}${uid}`, room || "active", "EX", 3600);
+}
+
+async function clearUserInCall(uid) {
+  if (!uid) return;
+  await redis.del(`${ACTIVE_CALL_PREFIX}${uid}`);
+}
+
+async function isUserInCall(uid) {
+  if (!uid) return false;
+  const [active, session] = await redis.mget(`${ACTIVE_CALL_PREFIX}${uid}`, `camverz:call_session:${uid}`);
+  return !!(active || session);
+}
+
+function normalizeCat(category) {
+  const c = String(category || "straight").toLowerCase().trim();
+  return (c === "gay" || c === "lesbian") ? c : "straight";
+}
+
+async function markMatchConnected(uidA, uidB, category) {
+  if (!uidA || !uidB || uidA === uidB) return;
+  const cat = normalizeCat(category);
+  const keyA = `${CONNECTED_SET_PREFIX}${uidA}:${cat}`;
+  const keyB = `${CONNECTED_SET_PREFIX}${uidB}:${cat}`;
+  const pipe = redis.pipeline();
+  pipe.sadd(keyA, uidB);
+  pipe.expire(keyA, 604800); // 7 days
+  pipe.sadd(keyB, uidA);
+  pipe.expire(keyB, 604800);
+  await pipe.exec();
+}
+
+async function isMatchConnected(uidA, uidB, category) {
+  if (!uidA || !uidB) return false;
+  const keyA = `${CONNECTED_SET_PREFIX}${uidA}:${normalizeCat(category)}`;
+  return (await redis.sismember(keyA, uidB)) === 1;
+}
+
+async function getConnectedSet(uid, category) {
+  if (!uid) return new Set();
+  const key = `${CONNECTED_SET_PREFIX}${uid}:${normalizeCat(category)}`;
+  const members = await redis.smembers(key);
+  return new Set(members || []);
+}
+
+async function resetConnectedSet(uid, category) {
+  if (!uid) return;
+  const cat = normalizeCat(category);
+  await redis.del(`${CONNECTED_SET_PREFIX}${uid}:${cat}`);
+  await redis.del(`${CURSOR_PREFIX}${uid}:${cat}`);
+}
+
+async function getBroadcastCursor(uid, category) {
+  if (!uid) return 0;
+  const val = await redis.get(`${CURSOR_PREFIX}${uid}:${normalizeCat(category)}`);
+  const parsed = parseInt(val || "0", 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+async function setBroadcastCursor(uid, category, offset) {
+  if (!uid) return;
+  await redis.set(`${CURSOR_PREFIX}${uid}:${normalizeCat(category)}`, String(Math.max(0, offset)), "EX", 86400);
+}
+
+async function getBroadcastFilterState(callerUid, candidateIds) {
+  if (!candidateIds || candidateIds.length === 0) {
+    return { activeCallMap: new Set(), pairCdMap: new Set(), recvCdMap: new Set(), socketMap: {} };
+  }
+  const pipe = redis.pipeline();
+  for (const id of candidateIds) pipe.get(`${ACTIVE_CALL_PREFIX}${id}`);
+  for (const id of candidateIds) pipe.get(`camverz:call_session:${id}`);
+  for (const id of candidateIds) pipe.get(`${PAIR_COOLDOWN_PREFIX}${callerUid}:${id}`);
+  for (const id of candidateIds) pipe.get(`${RECV_COOLDOWN_PREFIX}${id}`);
+  pipe.hmget(USER_SOCKET_KEY, ...candidateIds);
+
+  const results = await pipe.exec();
+  const n = candidateIds.length;
+  const activeCallMap = new Set();
+  const pairCdMap = new Set();
+  const recvCdMap = new Set();
+  const socketMap = {};
+
+  for (let i = 0; i < n; i++) {
+    const activeVal = results[i] && results[i][1];
+    const sessVal = results[n + i] && results[n + i][1];
+    if (activeVal || sessVal) activeCallMap.add(candidateIds[i]);
+    if (results[2 * n + i] && results[2 * n + i][1]) pairCdMap.add(candidateIds[i]);
+    if (results[3 * n + i] && results[3 * n + i][1]) recvCdMap.add(candidateIds[i]);
+  }
+  const socketArr = (results[4 * n] && results[4 * n][1]) || [];
+  for (let i = 0; i < n; i++) {
+    if (socketArr[i]) socketMap[candidateIds[i]] = socketArr[i];
+  }
+
+  return { activeCallMap, pairCdMap, recvCdMap, socketMap };
+}
+
+async function markBroadcastNotified(callerUid, candidateIds, pairCooldownSec = 600, recvCooldownSec = 20) {
+  if (!callerUid || !candidateIds || candidateIds.length === 0) return;
+  const pipe = redis.pipeline();
+  for (const id of candidateIds) {
+    pipe.set(`${PAIR_COOLDOWN_PREFIX}${callerUid}:${id}`, "1", "EX", pairCooldownSec);
+    pipe.set(`${RECV_COOLDOWN_PREFIX}${id}`, "1", "EX", recvCooldownSec);
+  }
+  await pipe.exec();
+}
+
 module.exports = {
   redis,
   setUserOnline,
@@ -185,4 +303,15 @@ module.exports = {
   setAutologinToken,
   getAutologinUser,
   healthCheck,
+  setUserInCall,
+  clearUserInCall,
+  isUserInCall,
+  markMatchConnected,
+  isMatchConnected,
+  getConnectedSet,
+  resetConnectedSet,
+  getBroadcastCursor,
+  setBroadcastCursor,
+  getBroadcastFilterState,
+  markBroadcastNotified,
 };
