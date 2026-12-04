@@ -430,9 +430,10 @@ app.get("/api/webrtc/ice", (req, res) => {
  *   - Cursor-based DB pagination + Redis pipeline filtering + controlled batch cap (60 per wave) + FCM multicast batching.
  */
 const MAX_BROADCAST_TARGETS_PER_WAVE = 60;
+const MIN_FRESH_POOL_BEFORE_RESET = 3; // Ensures small/test pools never stall on 1-2 unresponsive accounts
 const DB_SCAN_PAGE_SIZE = 250;
 const MISSED_PAIR_COOLDOWN_SEC = 600; // 10 minutes
-const GLOBAL_RECIPIENT_COOLDOWN_SEC = 20;
+const GLOBAL_RECIPIENT_COOLDOWN_SEC = 5;
 
 async function dispatchMatchBroadcast(callerUid, callerGender, category, callerSocketId) {
   try {
@@ -507,7 +508,7 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
     let cursorOffset = await redisModule.getBroadcastCursor(callerUid, cat);
     let poolResetTriggered = false;
 
-    const selectEligibleBatch = async (startOffset, ignoreConnectedSet = false) => {
+    const selectEligibleBatch = async (startOffset, ignoreConnectedSet = false, ignorePairCooldown = false) => {
       const selected = [];
       let offset = startOffset;
       let wrapped = false;
@@ -565,8 +566,8 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
 
           reachableNonConnectedCount++;
 
-          // 3. Skip users on short missed-notification pair cooldown (10m) or global anti-spam cooldown (20s)
-          if (pairCdMap.has(candidate.id) || recvCdMap.has(candidate.id)) continue;
+          // 3. Skip users on short missed-notification pair cooldown (10m) or global anti-spam cooldown (5s)
+          if (!ignorePairCooldown && (pairCdMap.has(candidate.id) || recvCdMap.has(candidate.id))) continue;
 
           selected.push({ ...candidate, _socketId: hasLiveSocket ? sid : null });
           if (selected.length >= MAX_BROADCAST_TARGETS_PER_WAVE) break;
@@ -584,17 +585,22 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
       return { selected, nextOffset: offset, reachableNonConnectedCount };
     };
 
-    let { selected: chosenCandidates, nextOffset, reachableNonConnectedCount } = await selectEligibleBatch(cursorOffset, false);
+    let { selected: chosenCandidates, nextOffset, reachableNonConnectedCount } = await selectEligibleBatch(cursorOffset, false, false);
 
-    // Full-pool / dead-pool reset:
-    // If no eligible candidates were found (e.g., all active users are already in connectedSet while remaining rows are uninstalled/cooldown),
-    // reset connectedSet & re-select so active users can be matched again without getting stuck!
-    if (chosenCandidates.length === 0 && connectedSet.size > 0) {
-      console.log(`🔄 [Pool Reset] Caller ${callerUid} (${cat}) had 0 available new targets (nonConnectedReachable=${reachableNonConnectedCount}, connected=${connectedSet.size}). Resetting connectedSet!`);
+    // Pool exhaustion / small-pool rotation guarantee:
+    // If fewer than MIN_FRESH_POOL_BEFORE_RESET (3) new targets were found while connectedSet is non-empty,
+    // reset connectedSet & include previously connected active users so small/test pools never stall on 1-2 unresponsive accounts.
+    if (chosenCandidates.length < MIN_FRESH_POOL_BEFORE_RESET && connectedSet.size > 0) {
+      console.log(`🔄 [Pool Reset] Caller ${callerUid} (${cat}) found only ${chosenCandidates.length} fresh target(s) (nonConnectedReachable=${reachableNonConnectedCount}, connected=${connectedSet.size}). Resetting connectedSet!`);
       await redisModule.resetConnectedSet(callerUid, cat);
       connectedSet = new Set();
       poolResetTriggered = true;
-      ({ selected: chosenCandidates, nextOffset } = await selectEligibleBatch(0, true));
+      ({ selected: chosenCandidates, nextOffset } = await selectEligibleBatch(0, true, false));
+    }
+
+    // Last-resort fallback: if all reachable users were on missed-notification cooldown, bypass pair cooldown for this wave
+    if (chosenCandidates.length === 0) {
+      ({ selected: chosenCandidates, nextOffset } = await selectEligibleBatch(0, true, true));
     }
 
     await redisModule.setBroadcastCursor(callerUid, cat, nextOffset);
@@ -1035,6 +1041,7 @@ io.on("connection", (socket) => {
 
     await redisModule.setUserOnline(uid, socket.id);
     await redisModule.removeFromQueue(uid);
+    await redisModule.clearUserInCall(uid);
     query("UPDATE users SET last_active_at = NOW() WHERE id = $1", [uid]).catch(() => {});
 
     console.log("➕ Queue request from user:", uid, "category:", normalizedCategory, "gender:", normalizedGender);
