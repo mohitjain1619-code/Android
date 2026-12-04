@@ -209,10 +209,11 @@ async function runMigrations() {
       ADD COLUMN IF NOT EXISTS plan_started_at TIMESTAMPTZ;
     `);
 
-    // 8. Add sex_preference to users
+    // 8. Add sex_preference and notifications_enabled to users
     await pool.query(`
       ALTER TABLE users 
-      ADD COLUMN IF NOT EXISTS sex_preference TEXT NOT NULL DEFAULT 'Straight';
+      ADD COLUMN IF NOT EXISTS sex_preference TEXT NOT NULL DEFAULT 'Straight',
+      ADD COLUMN IF NOT EXISTS notifications_enabled BOOLEAN NOT NULL DEFAULT true;
     `);
 
     // 9. Add database speed indexes to prevent slow queries on active feeds

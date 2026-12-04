@@ -514,14 +514,15 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
       let reachableNonConnectedCount = 0;
 
       // Scan up to 3 pages (750 rows) per broadcast wave to collect up to MAX_BROADCAST_TARGETS_PER_WAVE eligible users
+      // Only includes users who have Camverz installed (valid fcm_token or live socket) AND notifications enabled (no 30-day cutoff)
       for (let page = 0; page < 3 && selected.length < MAX_BROADCAST_TARGETS_PER_WAVE; page++) {
         const sql = `
-          SELECT id, name, gender, verified, fcm_token, last_active_at
+          SELECT id, name, gender, verified, fcm_token, COALESCE(notifications_enabled, true) as notifications_enabled
           FROM users
           WHERE id != $1
             AND COALESCE(is_bot, false) = false
             AND ${sqlCondition}
-            AND (last_active_at IS NULL OR last_active_at > NOW() - INTERVAL '30 days')
+            AND COALESCE(notifications_enabled, true) = true
           ORDER BY
             CASE WHEN fcm_token IS NOT NULL AND TRIM(fcm_token) != '' THEN 0 ELSE 1 END,
             last_active_at DESC NULLS LAST,
@@ -1778,6 +1779,7 @@ server.listen(PORT, async () => {
   // Auto-migrate database schema columns if missing
   try {
     await query("ALTER TABLE users ADD COLUMN IF NOT EXISTS sex_preference TEXT DEFAULT 'Straight'");
+    await query("ALTER TABLE users ADD COLUMN IF NOT EXISTS notifications_enabled BOOLEAN NOT NULL DEFAULT true");
     console.log("✅ Database auto-migration completed successfully.");
   } catch (migErr) {
     console.warn("⚠️ Non-fatal auto-migration log:", migErr.message);

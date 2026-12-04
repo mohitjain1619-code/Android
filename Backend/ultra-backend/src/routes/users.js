@@ -421,17 +421,19 @@ function formatUser(user) {
 // ============================================
 router.post("/fcm-token", requireAuth, async (req, res) => {
   try {
-    const { fcmToken } = req.body;
+    const { fcmToken, notificationsEnabled } = req.body;
     if (!fcmToken || typeof fcmToken !== "string" || !fcmToken.trim()) {
       return res.status(400).json({ error: "fcmToken is required" });
     }
 
+    const notifEnabled = typeof notificationsEnabled === "boolean" ? notificationsEnabled : true;
+
     await query(
-      "UPDATE users SET fcm_token = $1, fcm_updated_at = NOW() WHERE id = $2",
-      [fcmToken.trim(), req.user.userId]
+      "UPDATE users SET fcm_token = $1, notifications_enabled = $2, fcm_updated_at = NOW() WHERE id = $3",
+      [fcmToken.trim(), notifEnabled, req.user.userId]
     );
 
-    return res.json({ ok: true, message: "FCM token updated successfully" });
+    return res.json({ ok: true, message: "FCM token updated successfully", notificationsEnabled: notifEnabled });
   } catch (err) {
     console.error("Update FCM token error:", err);
     return res.status(500).json({ error: "Internal error" });

@@ -372,8 +372,15 @@ public class TokenManager {
 
         try {
             android.util.Log.d("TokenManager", "Syncing FCM Token to server: " + fcm.substring(0, Math.min(15, fcm.length())) + "...");
+            boolean notifEnabled = true;
+            try {
+                if (context != null) {
+                    notifEnabled = androidx.core.app.NotificationManagerCompat.from(context.getApplicationContext()).areNotificationsEnabled();
+                }
+            } catch (Throwable ignored) {}
             java.util.Map<String, Object> body = new java.util.HashMap<>();
             body.put("fcmToken", fcm);
+            body.put("notificationsEnabled", notifEnabled);
             ApiClient.getInstance(context).getApi().updateFcmToken(body).enqueue(new retrofit2.Callback<com.google.gson.JsonObject>() {
                 @Override
                 public void onResponse(retrofit2.Call<com.google.gson.JsonObject> call, retrofit2.Response<com.google.gson.JsonObject> response) {
