@@ -114,7 +114,8 @@ public class CallActivity extends BaseActivity {
     private boolean isCameraCapturing = false;
 
     private final List<IceCandidate> pendingIceCandidates = java.util.Collections.synchronizedList(new ArrayList<>());
-    private boolean isRemoteDescriptionSet = false;
+    private volatile boolean isRemoteDescriptionSet = false;
+    private volatile SessionDescription pendingRemoteOffer = null;
 
     private Object audioFocusRequest = null; // Use Object to support API < 26 and API >= 26
     private final android.media.AudioManager.OnAudioFocusChangeListener audioFocusChangeListener = focusChange -> {
@@ -192,6 +193,7 @@ public class CallActivity extends BaseActivity {
 
     private void drainRemoteIceCandidates() {
         synchronized (pendingIceCandidates) {
+            isRemoteDescriptionSet = true;
             Log.d(TAG, "Draining " + pendingIceCandidates.size() + " remote ICE candidates");
             for (IceCandidate candidate : pendingIceCandidates) {
                 if (peerConnection != null) {
@@ -276,16 +278,26 @@ public class CallActivity extends BaseActivity {
     private class SimpleSdp implements SdpObserver {
         private final String eventName;
         private final boolean isRemote;
+        private final Runnable onSetSuccessAction;
+
         public SimpleSdp(String eventName, boolean isRemote) {
+            this(eventName, isRemote, null);
+        }
+
+        public SimpleSdp(String eventName, boolean isRemote, Runnable onSetSuccessAction) {
             this.eventName = eventName;
             this.isRemote = isRemote;
+            this.onSetSuccessAction = onSetSuccessAction;
         }
+
         @Override public void onCreateSuccess(SessionDescription s) { Log.d(TAG, eventName + " - onCreateSuccess"); }
         @Override public void onSetSuccess() {
             Log.d(TAG, eventName + " - onSetSuccess");
             if (isRemote) {
-                isRemoteDescriptionSet = true;
                 drainRemoteIceCandidates();
+            }
+            if (onSetSuccessAction != null) {
+                onSetSuccessAction.run();
             }
         }
         @Override public void onCreateFailure(String s) { Log.e(TAG, eventName + " - onCreateFailure: " + s); }
@@ -874,9 +886,10 @@ public class CallActivity extends BaseActivity {
         localView.init(eglBase.getEglBaseContext(), null);
         if (remoteView != null) {
             remoteView.init(eglBase.getEglBaseContext(), null);
-            remoteView.setMirror(true);
+            remoteView.setMirror(false);
             remoteView.setScalingType(org.webrtc.RendererCommon.ScalingType.SCALE_ASPECT_FILL);
             remoteView.setEnableHardwareScaler(true);
+            remoteView.setVisibility(View.VISIBLE);
         }
         localView.setZOrderMediaOverlay(true);
         localView.setMirror(true);
@@ -956,6 +969,7 @@ public class CallActivity extends BaseActivity {
         runOnUiThread(() -> {
             if (remoteView != null && remoteVideoTrack != null) {
                 try {
+                    remoteView.setVisibility(View.VISIBLE);
                     remoteVideoTrack.addSink(remoteView);
                 } catch (Exception e) {
                     Log.e(TAG, "Error adding sink to remoteView", e);
@@ -1330,6 +1344,12 @@ public class CallActivity extends BaseActivity {
         }
 
         isReconnectingIce = false;
+        if (pendingRemoteOffer != null && peerConnection != null) {
+            SessionDescription queuedOffer = pendingRemoteOffer;
+            pendingRemoteOffer = null;
+            Log.d(TAG, "📥 Applying buffered remote offer after TURN PeerConnection creation");
+            peerConnection.setRemoteDescription(new SimpleSdp("BufferedRemoteOffer", true, this::createAnswer), queuedOffer);
+        }
         emitRegisterAndJoinCallRoom();
         if (!isPrivateCall || isCallAccepted) {
             timeoutHandler.removeCallbacks(timeoutRunnable);
@@ -1431,7 +1451,9 @@ public class CallActivity extends BaseActivity {
                 connectionStatus.setText("Connected");
             }
             if (isVideoCall) {
-                fadeOutRemoteOverlay(null);
+                if (remoteVideoTrack != null) {
+                    fadeOutRemoteOverlay(null);
+                }
             } else {
                 if (remoteAvatarStatusText != null) {
                     remoteAvatarStatusText.setText("Voice Call");
@@ -1547,8 +1569,16 @@ public class CallActivity extends BaseActivity {
                 String tunedOffer = tuneOpusSdp(offerSdp);
                 SessionDescription sdp = new SessionDescription(SessionDescription.Type.OFFER, tunedOffer);
                 if (peerConnection != null) {
-                    peerConnection.setRemoteDescription(new SimpleSdp("RemoteOffer", true), sdp);
-                    createAnswer();
+                    synchronized (pendingIceCandidates) {
+                        isRemoteDescriptionSet = false;
+                    }
+                    peerConnection.setRemoteDescription(
+                            new SimpleSdp("RemoteOffer", true, this::createAnswer),
+                            sdp
+                    );
+                } else {
+                    Log.w(TAG, "⏳ peerConnection null when receive-offer arrived; buffering offer");
+                    pendingRemoteOffer = sdp;
                 }
             } catch (JSONException e) {
                 Log.e(TAG, "Error processing receive-offer", e);
@@ -1579,12 +1609,12 @@ public class CallActivity extends BaseActivity {
                         data.getInt("sdpMLineIndex"),
                         data.getString("candidate")
                 );
-                if (isRemoteDescriptionSet) {
-                    if (peerConnection != null) {
+                synchronized (pendingIceCandidates) {
+                    if (isRemoteDescriptionSet && peerConnection != null) {
                         peerConnection.addIceCandidate(candidate);
+                    } else {
+                        pendingIceCandidates.add(candidate);
                     }
-                } else {
-                    pendingIceCandidates.add(candidate);
                 }
             } catch (JSONException e) {
                 Log.e(TAG, "Error processing receive-ice", e);
@@ -1600,8 +1630,15 @@ public class CallActivity extends BaseActivity {
                     String tunedOffer = tuneOpusSdp(offerSdp);
                     SessionDescription sdp = new SessionDescription(SessionDescription.Type.OFFER, tunedOffer);
                     if (peerConnection != null) {
-                        peerConnection.setRemoteDescription(new SimpleSdp("RemotePrivateOffer", true), sdp);
-                        createAnswer();
+                        synchronized (pendingIceCandidates) {
+                            isRemoteDescriptionSet = false;
+                        }
+                        peerConnection.setRemoteDescription(
+                                new SimpleSdp("RemotePrivateOffer", true, this::createAnswer),
+                                sdp
+                        );
+                    } else {
+                        pendingRemoteOffer = sdp;
                     }
                 } catch (JSONException e) {
                     Log.e(TAG, "Error processing receive-private-offer", e);
@@ -1632,12 +1669,12 @@ public class CallActivity extends BaseActivity {
                             data.getInt("sdpMLineIndex"),
                             data.getString("candidate")
                     );
-                    if (isRemoteDescriptionSet) {
-                        if (peerConnection != null) {
+                    synchronized (pendingIceCandidates) {
+                        if (isRemoteDescriptionSet && peerConnection != null) {
                             peerConnection.addIceCandidate(candidate);
+                        } else {
+                            pendingIceCandidates.add(candidate);
                         }
-                    } else {
-                        pendingIceCandidates.add(candidate);
                     }
                 } catch (JSONException e) {
                     Log.e(TAG, "Error processing receive-private-ice", e);
@@ -1803,8 +1840,10 @@ public class CallActivity extends BaseActivity {
                 if (peerConnection != null) {
                     String tunedDesc = tuneOpusSdp(sdp.description);
                     SessionDescription tunedSdp = new SessionDescription(sdp.type, tunedDesc);
-                    peerConnection.setLocalDescription(new SimpleSdp("LocalOffer", false), tunedSdp);
-                    sendOffer(tunedSdp);
+                    peerConnection.setLocalDescription(
+                            new SimpleSdp("LocalOffer", false, () -> sendOffer(tunedSdp)),
+                            tunedSdp
+                    );
                 }
             }
         }, sdpMediaConstraints);
@@ -1823,8 +1862,10 @@ public class CallActivity extends BaseActivity {
                 if (peerConnection != null) {
                     String tunedDesc = tuneOpusSdp(sdp.description);
                     SessionDescription tunedSdp = new SessionDescription(sdp.type, tunedDesc);
-                    peerConnection.setLocalDescription(new SimpleSdp("LocalAnswer", false), tunedSdp);
-                    sendAnswer(tunedSdp);
+                    peerConnection.setLocalDescription(
+                            new SimpleSdp("LocalAnswer", false, () -> sendAnswer(tunedSdp)),
+                            tunedSdp
+                    );
                 }
             }
         }, sdpMediaConstraints);

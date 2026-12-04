@@ -429,7 +429,8 @@ public class ConnectingActivity extends BaseActivity {
                 boolean isBotCall = data.has("isBotCall") && data.optBoolean("isBotCall");
                 String botVideoUrl = data.has("botVideoUrl") ? data.optString("botVideoUrl") : "";
                 String botAssetPath = data.has("botAssetPath") ? data.optString("botAssetPath") : "";
-                Log.d(TAG, "📥 match-found details -> peerId: " + peerId + ", isBotCall: " + isBotCall + ", myUid: " + myUid);
+                String serverRoom = data.has("room") ? data.optString("room", "") : "";
+                Log.d(TAG, "📥 match-found details -> peerId: " + peerId + ", isBotCall: " + isBotCall + ", room: " + serverRoom + ", myUid: " + myUid);
 
                 if (peerId.equals(myUid)) return;
 
@@ -438,7 +439,7 @@ public class ConnectingActivity extends BaseActivity {
                     matchAccepted = true;
                     stopQueueHeartbeat();
                     matchedPeerId = peerId;
-                    startMatchTransitionCountdown(peerId, peerName, peerAvatar, isBotCall, botVideoUrl, botAssetPath);
+                    startMatchTransitionCountdown(peerId, peerName, peerAvatar, isBotCall, botVideoUrl, botAssetPath, serverRoom);
                 });
 
             } catch (Exception e) {
@@ -448,7 +449,7 @@ public class ConnectingActivity extends BaseActivity {
         socket.on("match-found", matchFoundListener);
     }
 
-    private void startMatchTransitionCountdown(String peerId, String peerName, String peerAvatar, boolean isBotCall, String botVideoUrl, String botAssetPath) {
+    private void startMatchTransitionCountdown(String peerId, String peerName, String peerAvatar, boolean isBotCall, String botVideoUrl, String botAssetPath, String serverRoom) {
         cancelCountdown();
         runOnUiThread(() -> {
             if (waitingText != null && !isFinishing() && !isDestroyed()) {
@@ -459,13 +460,13 @@ public class ConnectingActivity extends BaseActivity {
         countdownHandler = new Handler(Looper.getMainLooper());
         countdownRunnable = () -> {
             if (isFinishing() || isDestroyed()) return;
-            transitionToCall(peerId, peerName, peerAvatar, isBotCall, botVideoUrl, botAssetPath);
+            transitionToCall(peerId, peerName, peerAvatar, isBotCall, botVideoUrl, botAssetPath, serverRoom);
         };
         // Fast 300ms transition for real matches so caller joins WebRTC room immediately with broadcast acceptor
         countdownHandler.postDelayed(countdownRunnable, isBotCall ? 1500 : 300);
     }
 
-    private void transitionToCall(String peerId, String peerName, String peerAvatar, boolean isBotCall, String botVideoUrl, String botAssetPath) {
+    private void transitionToCall(String peerId, String peerName, String peerAvatar, boolean isBotCall, String botVideoUrl, String botAssetPath, String serverRoom) {
         destroyNativeAd();
         Log.d(TAG, "🚀 transitionToCall starting CallActivity with peerId: " + peerId + ", isBotCall: " + isBotCall);
         matchAccepted = true;
@@ -474,7 +475,9 @@ public class ConnectingActivity extends BaseActivity {
         if (peerName != null && !peerName.isEmpty()) i.putExtra("peerName", peerName);
         if (peerAvatar != null && !peerAvatar.isEmpty()) i.putExtra("peerAvatar", peerAvatar);
         i.putExtra("category", category);
-        String deterministicRoom = myUid.compareTo(peerId) < 0 ? myUid + "_" + peerId : peerId + "_" + myUid;
+        String deterministicRoom = (serverRoom != null && !serverRoom.isEmpty())
+                ? serverRoom
+                : (myUid.compareTo(peerId) < 0 ? myUid + "_" + peerId : peerId + "_" + myUid);
         i.putExtra("roomName", deterministicRoom);
         i.putExtra("isBotCall", isBotCall);
         i.putExtra("botVideoUrl", botVideoUrl);
