@@ -945,6 +945,8 @@ public class MainScreenActivity extends BaseActivity {
                             CallLimitManager.setRewardedTier(MainScreenActivity.this, nextTier);
                             CallLimitManager.addFreeSeconds(MainScreenActivity.this, 300); // 5 minutes
                             CallLimitManager.resetRewardedAdsWatched(MainScreenActivity.this);
+                            CallLimitManager.setDisconnectedDueToLimit(MainScreenActivity.this, false);
+                            Log.d(TAG, "🎉 3/3 ads watched! Free seconds now: " + CallLimitManager.getFreeSecondsLeft(MainScreenActivity.this) + ", tier: " + nextTier);
 
                             new androidx.appcompat.app.AlertDialog.Builder(MainScreenActivity.this)
                                 .setTitle("Timing Extended! 🎉")

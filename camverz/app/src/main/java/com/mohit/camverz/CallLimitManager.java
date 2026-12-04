@@ -14,7 +14,7 @@ public class CallLimitManager {
 
     public static void setDisconnectedDueToLimit(Context context, boolean value) {
         if (context == null) return;
-        getPrefs(context).edit().putBoolean(KEY_DISCONNECTED_DUE_TO_LIMIT, value).apply();
+        getPrefs(context).edit().putBoolean(KEY_DISCONNECTED_DUE_TO_LIMIT, value).commit();
     }
 
     public static boolean isDisconnectedDueToLimit(Context context) {
@@ -40,8 +40,12 @@ public class CallLimitManager {
     }
 
     public static void addFreeSeconds(Context context, long seconds) {
-        long current = getFreeSecondsLeft(context);
-        getPrefs(context).edit().putLong(KEY_FREE_SECONDS_LEFT, current + seconds).apply();
+        if (context == null || seconds <= 0) return;
+        long current = Math.max(0L, getFreeSecondsLeft(context));
+        getPrefs(context).edit()
+                .putLong(KEY_FREE_SECONDS_LEFT, current + seconds)
+                .putBoolean(KEY_DISCONNECTED_DUE_TO_LIMIT, false)
+                .commit();
     }
 
     public static int getRewardedAdsWatched(Context context) {
@@ -50,11 +54,11 @@ public class CallLimitManager {
 
     public static void incrementRewardedAdsWatched(Context context) {
         int watched = getRewardedAdsWatched(context);
-        getPrefs(context).edit().putInt(KEY_REWARDED_ADS_WATCHED, watched + 1).apply();
+        getPrefs(context).edit().putInt(KEY_REWARDED_ADS_WATCHED, watched + 1).commit();
     }
 
     public static void resetRewardedAdsWatched(Context context) {
-        getPrefs(context).edit().putInt(KEY_REWARDED_ADS_WATCHED, 0).apply();
+        getPrefs(context).edit().putInt(KEY_REWARDED_ADS_WATCHED, 0).commit();
     }
 
     public static int getRewardedTier(Context context) {
@@ -62,7 +66,7 @@ public class CallLimitManager {
     }
 
     public static void setRewardedTier(Context context, int tier) {
-        getPrefs(context).edit().putInt(KEY_REWARDED_TIER, tier).apply();
+        getPrefs(context).edit().putInt(KEY_REWARDED_TIER, tier).commit();
     }
 
     public static int getBlockLevel(Context context) {

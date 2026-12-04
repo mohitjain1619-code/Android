@@ -2629,11 +2629,17 @@ public class CallActivity extends BaseActivity {
     }
 
     private void startLimitCountdown() {
-        if (tokenManager.hasVideoCallPlan() || isBotCall) return;
+        if (tokenManager.hasVideoCallPlan() || isBotCall || callEnded) return;
+        if (limitCountdownHandler != null && limitCountdownRunnable != null) {
+            limitCountdownHandler.removeCallbacks(limitCountdownRunnable);
+        }
         limitCountdownHandler = new android.os.Handler(android.os.Looper.getMainLooper());
         limitCountdownRunnable = new Runnable() {
             @Override
             public void run() {
+                if (callEnded || isFinishing() || isDestroyed()) {
+                    return;
+                }
                 CallLimitManager.decrementFreeSeconds(CallActivity.this);
                 long secondsLeft = CallLimitManager.getFreeSecondsLeft(CallActivity.this);
                 Log.d(TAG, "⏱️ Free seconds left: " + secondsLeft);
