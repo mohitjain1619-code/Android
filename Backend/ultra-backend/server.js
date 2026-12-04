@@ -507,20 +507,21 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
     let cursorOffset = await redisModule.getBroadcastCursor(callerUid, cat);
     let poolResetTriggered = false;
 
-    const selectEligibleBatch = async (startOffset) => {
+    const selectEligibleBatch = async (startOffset, ignoreConnectedSet = false) => {
       const selected = [];
       let offset = startOffset;
       let wrapped = false;
-      let totalNonBusyPoolRows = 0;
+      let reachableNonConnectedCount = 0;
 
       // Scan up to 3 pages (750 rows) per broadcast wave to collect up to MAX_BROADCAST_TARGETS_PER_WAVE eligible users
       for (let page = 0; page < 3 && selected.length < MAX_BROADCAST_TARGETS_PER_WAVE; page++) {
         const sql = `
-          SELECT id, name, gender, verified, fcm_token
+          SELECT id, name, gender, verified, fcm_token, last_active_at
           FROM users
           WHERE id != $1
             AND COALESCE(is_bot, false) = false
             AND ${sqlCondition}
+            AND (last_active_at IS NULL OR last_active_at > NOW() - INTERVAL '30 days')
           ORDER BY
             CASE WHEN fcm_token IS NOT NULL AND TRIM(fcm_token) != '' THEN 0 ELSE 1 END,
             last_active_at DESC NULLS LAST,
@@ -543,25 +544,30 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
         const { activeCallMap, pairCdMap, recvCdMap, socketMap } = await redisModule.getBroadcastFilterState(callerUid, candidateIds);
 
         for (const candidate of rows) {
+          const sid = socketMap[candidate.id];
+          const targetSock = sid ? io.sockets.sockets.get(sid) : null;
+          const hasLiveSocket = !!(targetSock && targetSock.connected);
+          const hasFcmToken = !!(candidate.fcm_token && candidate.fcm_token.trim());
+
+          // Skip completely unreachable / uninstalled profiles (no live socket AND no FCM token)
+          // so uninstalled users never block pool rotation!
+          if (!hasLiveSocket && !hasFcmToken) continue;
+
           // 1. Skip users already in a live call (active_call / call_session / live socket room)
           if (activeCallMap.has(candidate.id)) continue;
-          const sid = socketMap[candidate.id];
-          if (sid) {
-            const targetSock = io.sockets.sockets.get(sid);
-            if (targetSock && (targetSock.currentRoom || targetSock.isSearching)) {
-              continue;
-            }
+          if (targetSock && (targetSock.currentRoom || targetSock.isSearching)) {
+            continue;
           }
 
-          totalNonBusyPoolRows++;
-
           // 2. Permutation rule: skip users already connected with THIS caller in this category
-          if (connectedSet.has(candidate.id)) continue;
+          if (!ignoreConnectedSet && connectedSet.has(candidate.id)) continue;
+
+          reachableNonConnectedCount++;
 
           // 3. Skip users on short missed-notification pair cooldown (10m) or global anti-spam cooldown (20s)
           if (pairCdMap.has(candidate.id) || recvCdMap.has(candidate.id)) continue;
 
-          selected.push({ ...candidate, _socketId: sid || null });
+          selected.push({ ...candidate, _socketId: hasLiveSocket ? sid : null });
           if (selected.length >= MAX_BROADCAST_TARGETS_PER_WAVE) break;
         }
 
@@ -574,18 +580,20 @@ async function dispatchMatchBroadcast(callerUid, callerGender, category, callerS
         }
       }
 
-      return { selected, nextOffset: offset, totalNonBusyPoolRows };
+      return { selected, nextOffset: offset, reachableNonConnectedCount };
     };
 
-    let { selected: chosenCandidates, nextOffset, totalNonBusyPoolRows } = await selectEligibleBatch(cursorOffset);
+    let { selected: chosenCandidates, nextOffset, reachableNonConnectedCount } = await selectEligibleBatch(cursorOffset, false);
 
-    // Full-pool reset: if caller has connected with every non-busy user in the pool, reset connectedSet & start fresh!
-    if (chosenCandidates.length === 0 && connectedSet.size > 0 && totalNonBusyPoolRows > 0) {
-      console.log(`🔄 [Pool Exhausted Reset] Caller ${callerUid} (${cat}) covered all eligible users (${connectedSet.size}). Resetting connectedSet!`);
+    // Full-pool / dead-pool reset:
+    // If no eligible candidates were found (e.g., all active users are already in connectedSet while remaining rows are uninstalled/cooldown),
+    // reset connectedSet & re-select so active users can be matched again without getting stuck!
+    if (chosenCandidates.length === 0 && connectedSet.size > 0) {
+      console.log(`🔄 [Pool Reset] Caller ${callerUid} (${cat}) had 0 available new targets (nonConnectedReachable=${reachableNonConnectedCount}, connected=${connectedSet.size}). Resetting connectedSet!`);
       await redisModule.resetConnectedSet(callerUid, cat);
       connectedSet = new Set();
       poolResetTriggered = true;
-      ({ selected: chosenCandidates, nextOffset } = await selectEligibleBatch(0));
+      ({ selected: chosenCandidates, nextOffset } = await selectEligibleBatch(0, true));
     }
 
     await redisModule.setBroadcastCursor(callerUid, cat, nextOffset);
