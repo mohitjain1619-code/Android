@@ -449,6 +449,10 @@ public class ConnectingActivity extends BaseActivity {
         socket.on("match-found", matchFoundListener);
     }
 
+    private void startMatchTransitionCountdown(String peerId, String peerName, String peerAvatar, boolean isBotCall, String botVideoUrl, String botAssetPath) {
+        startMatchTransitionCountdown(peerId, peerName, peerAvatar, isBotCall, botVideoUrl, botAssetPath, null);
+    }
+
     private void startMatchTransitionCountdown(String peerId, String peerName, String peerAvatar, boolean isBotCall, String botVideoUrl, String botAssetPath, String serverRoom) {
         cancelCountdown();
         runOnUiThread(() -> {
