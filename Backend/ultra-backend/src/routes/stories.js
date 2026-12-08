@@ -2,9 +2,59 @@ const express = require("express");
 const multer = require("multer");
 const fs = require("fs");
 const path = require("path");
+const { execFile } = require("child_process");
 const { queryOne, queryMany, query } = require("../config/database");
+const redisModule = require("../config/redis");
 const { requireAuth } = require("../middleware/auth");
 const botEngagementService = require("../services/botEngagementService");
+
+const ACTIVE_STORIES_CACHE_KEY = "camverz:active_stories:v1";
+
+/**
+ * Compress uploaded story media (video -> 720p H.264 faststart, image -> 1080px JPEG)
+ * using ffmpeg when available; falls back cleanly to original file on failure.
+ */
+function compressStoryMedia(filePath, type) {
+  return new Promise((resolve) => {
+    const ext = type === "VIDEO" ? ".mp4" : ".jpg";
+    const dir = path.dirname(filePath);
+    const base = path.basename(filePath, path.extname(filePath));
+    const outPath = path.join(dir, `${base}-opt${ext}`);
+
+    const args = type === "VIDEO"
+      ? [
+          "-y", "-v", "error", "-i", filePath,
+          "-vf", "scale='min(720,iw)':-2",
+          "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
+          "-movflags", "+faststart",
+          "-c:a", "aac", "-b:a", "96k",
+          outPath,
+        ]
+      : [
+          "-y", "-v", "error", "-i", filePath,
+          "-vf", "scale='min(1080,iw)':-2",
+          "-q:v", "4",
+          outPath,
+        ];
+
+    execFile("ffmpeg", args, { timeout: 45000 }, (err) => {
+      if (err || !fs.existsSync(outPath)) {
+        try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch (_) {}
+        return resolve(path.basename(filePath));
+      }
+      try {
+        const origSize = fs.statSync(filePath).size;
+        const newSize = fs.statSync(outPath).size;
+        if (newSize > 1024 && newSize < origSize) {
+          fs.unlinkSync(filePath);
+          return resolve(path.basename(outPath));
+        }
+        fs.unlinkSync(outPath);
+      } catch (_) {}
+      resolve(path.basename(filePath));
+    });
+  });
+}
 
 const router = express.Router();
 
@@ -58,28 +108,56 @@ router.get("/active", async (req, res) => {
     }
 
     const currentUserId = req.user ? req.user.userId : null;
-    const rows = await queryMany(
-      `SELECT s.*, u.name as user_name, u.avatar as user_avatar, u.photo_url as user_photo_url, u.email as user_email,
-              (SELECT COUNT(*)::int FROM story_views v WHERE v.story_id = s.id AND v.viewer_id != s.user_id) as views_count,
-              EXISTS(SELECT 1 FROM story_views v WHERE v.story_id = s.id AND v.viewer_id = $1) as has_viewed
-       FROM stories s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.expires_at > NOW()
-       ORDER BY s.created_at ASC`,
-      [currentUserId]
-    );
+
+    // 1. Fetch base active stories from Redis cache (30s TTL) or PostgreSQL
+    let baseRows = null;
+    try {
+      const cached = await redisModule.redis.get(ACTIVE_STORIES_CACHE_KEY);
+      if (cached) {
+        baseRows = JSON.parse(cached);
+      }
+    } catch (_) {}
+
+    if (!baseRows) {
+      baseRows = await queryMany(
+        `SELECT s.*, u.name as user_name, u.avatar as user_avatar, u.photo_url as user_photo_url, u.email as user_email,
+                (SELECT COUNT(*)::int
+                 FROM story_views v
+                 JOIN users vu ON vu.id = v.viewer_id
+                 WHERE v.story_id = s.id AND v.viewer_id != s.user_id AND COALESCE(vu.is_bot, false) = false) as views_count
+         FROM stories s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.expires_at > NOW()
+         ORDER BY s.created_at ASC`
+      );
+      try {
+        await redisModule.redis.set(ACTIVE_STORIES_CACHE_KEY, JSON.stringify(baseRows), "EX", 30);
+      } catch (_) {}
+    }
+
+    // 2. Fetch which stories this user has already viewed (tiny indexed lookup)
+    const viewedSet = new Set();
+    if (currentUserId && baseRows.length > 0) {
+      const storyIds = baseRows.map((r) => r.id);
+      const viewedRows = await queryMany(
+        `SELECT story_id FROM story_views WHERE viewer_id = $1 AND story_id = ANY($2::uuid[])`,
+        [currentUserId, storyIds]
+      ).catch(() => []);
+      for (const vr of viewedRows) {
+        viewedSet.add(vr.story_id);
+      }
+    }
 
     const grouped = {};
-    for (const r of rows) {
+    for (const r of baseRows) {
       // Validate local media existence if type is IMAGE or VIDEO
       if ((r.type === "IMAGE" || r.type === "VIDEO") && r.media_url) {
         let cleanMedia = r.media_url.replace(/^\/+/, "");
         if (cleanMedia.startsWith("uploads/")) {
           const diskPath = path.join(__dirname, "../../", cleanMedia);
           if (!fs.existsSync(diskPath)) {
-            // File does not exist on disk (e.g. wiped after host restart)
-            // Prune orphaned row from DB asynchronously so it never causes 404 again
             query("DELETE FROM stories WHERE id = $1", [r.id]).catch(() => {});
+            try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) {}
             continue;
           }
         }
@@ -105,7 +183,7 @@ router.get("/active", async (req, res) => {
         textColor: r.text_color,
         bgGradient: r.bg_gradient,
         viewsCount: r.views_count || 0,
-        hasViewed: !!r.has_viewed,
+        hasViewed: viewedSet.has(r.id),
         createdAt: new Date(r.created_at).getTime(),
         expiresAt: new Date(r.expires_at).getTime()
       });
@@ -136,12 +214,22 @@ router.post("/:id/view", async (req, res) => {
       return res.json({ ok: true, message: "Own story view ignored" });
     }
 
-    await query(
+    const insertRes = await query(
       `INSERT INTO story_views (story_id, viewer_id)
        VALUES ($1, $2)
-       ON CONFLICT (story_id, viewer_id) DO NOTHING`,
+       ON CONFLICT (story_id, viewer_id) DO NOTHING
+       RETURNING id`,
       [storyId, viewerId]
     );
+
+    if (insertRes && insertRes.rowCount > 0) {
+      try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) {}
+      const io = req.app.get("io");
+      if (io) {
+        io.emit("story-viewed", { storyId, viewerId });
+        io.emit("realmeet-stories-updated");
+      }
+    }
 
     res.json({ ok: true, message: "Story view recorded" });
   } catch (err) {
@@ -169,7 +257,7 @@ router.get("/:id/viewers", async (req, res) => {
       `SELECT v.created_at as viewed_at, (EXTRACT(EPOCH FROM v.created_at)*1000)::bigint as viewed_at_ms, u.id, u.name, u.avatar, u.photo_url
        FROM story_views v
        JOIN users u ON u.id = v.viewer_id
-       WHERE v.story_id = $1 AND v.viewer_id != $2
+       WHERE v.story_id = $1 AND v.viewer_id != $2 AND COALESCE(u.is_bot, false) = false
        ORDER BY v.created_at DESC`,
       [storyId, story.user_id]
     );
@@ -200,7 +288,9 @@ router.post("/upload", upload.single("media"), async (req, res) => {
       if (!req.file) {
         return res.status(400).json({ ok: false, error: "Missing media file attachment" });
       }
-      mediaUrl = `/uploads/stories/${req.file.filename}`;
+      const uploadedPath = path.join(storiesDir, req.file.filename);
+      const finalFilename = await compressStoryMedia(uploadedPath, type);
+      mediaUrl = `/uploads/stories/${finalFilename}`;
     }
 
     const inserted = await queryOne(
@@ -210,8 +300,7 @@ router.post("/upload", upload.single("media"), async (req, res) => {
       [req.user.userId, type, mediaUrl, textContent || "", textColor || "#FFFFFF", bgGradient || ""]
     );
 
-    // Trigger automated bot story views matching author's preferences
-    botEngagementService.scheduleStoryViews(inserted.id, req.user.userId);
+    try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) {}
 
     const io = req.app.get("io");
     if (io) {
@@ -248,6 +337,7 @@ router.delete("/:id", async (req, res) => {
     }
 
     await query("DELETE FROM stories WHERE id = $1", [req.params.id]);
+    try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) {}
 
     const io = req.app.get("io");
     if (io) {

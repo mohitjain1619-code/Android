@@ -3217,7 +3217,7 @@ function callFreeCloudAI(systemPrompt, userPrompt, messagesHistory = [], timeout
 
       const payload = JSON.stringify({
         messages,
-        model: "mistral",
+        model: "openai",
         seed: Math.floor(Math.random() * 100000),
       });
 
@@ -3237,16 +3237,22 @@ function callFreeCloudAI(systemPrompt, userPrompt, messagesHistory = [], timeout
             if (!resolved) {
               resolved = true;
               clearTimeout(timer);
+              if (res.statusCode && res.statusCode >= 400) {
+                return resolve(null);
+              }
+              const trimmedBody = (body || "").trim();
               if (
-                body.includes("Free limit reached") ||
-                body.includes("rate limit") ||
-                body.includes("Please wait") ||
-                body.includes("unlimited replies") ||
-                body.includes("Too Many Requests")
+                !trimmedBody ||
+                (trimmedBody.startsWith("{") && (trimmedBody.includes('"error"') || trimmedBody.includes('"success":false'))) ||
+                trimmedBody.includes("Free limit reached") ||
+                trimmedBody.includes("rate limit") ||
+                trimmedBody.includes("Please wait") ||
+                trimmedBody.includes("unlimited replies") ||
+                trimmedBody.includes("Too Many Requests")
               ) {
                 return resolve(null);
               }
-              const cleaned = cleanAIResponse(body);
+              const cleaned = cleanAIResponse(trimmedBody);
               if (cleaned && cleaned.length >= 2) return resolve(cleaned);
               resolve(null);
             }
@@ -4140,7 +4146,10 @@ async function runAutoCatchupWorker() {
   }
 }
 
-setInterval(runAutoCatchupWorker, 5 * 60 * 1000);
+const isPrimaryWorker = !process.env.NODE_APP_INSTANCE || process.env.NODE_APP_INSTANCE === "0";
+if (isPrimaryWorker) {
+  setInterval(runAutoCatchupWorker, 5 * 60 * 1000);
+}
 
 /**
  * =========================================================================
@@ -4619,10 +4628,12 @@ async function runLevel4RetentionWorker(appIo = null, appRedis = null) {
   }
 }
 
-// Run Level 4 worker every 10 minutes
-setInterval(runLevel4RetentionWorker, 10 * 60 * 1000);
-// Trigger initial scan 30 seconds after server start
-setTimeout(runLevel4RetentionWorker, 30 * 1000);
+// Run Level 4 worker every 10 minutes (primary worker only to prevent duplicate crons in PM2 cluster)
+if (isPrimaryWorker) {
+  setInterval(runLevel4RetentionWorker, 10 * 60 * 1000);
+  // Trigger initial scan 30 seconds after server start
+  setTimeout(runLevel4RetentionWorker, 30 * 1000);
+}
 
 module.exports = {
   ensureBotsSeeded,

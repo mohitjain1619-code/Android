@@ -170,10 +170,36 @@ async function getAutologinUser(token) {
 // ACTIVE CALL & MATCH PERMUTATION / COOLDOWNS
 // ============================================
 const ACTIVE_CALL_PREFIX = "camverz:active_call:";
+const SEARCHING_PREFIX = "camverz:searching:";
+const LAST_ACTIVE_SYNC_PREFIX = "camverz:last_active_sync:";
 const CONNECTED_SET_PREFIX = "camverz:match_connected:";
 const PAIR_COOLDOWN_PREFIX = "camverz:bcast_pair_cd:";
 const RECV_COOLDOWN_PREFIX = "camverz:bcast_recv_cd:";
 const CURSOR_PREFIX = "camverz:bcast_cursor:";
+
+async function setUserSearching(uid, isSearching) {
+  if (!uid) return;
+  if (isSearching) {
+    await redis.set(`${SEARCHING_PREFIX}${uid}`, "1", "EX", 60);
+  } else {
+    await redis.del(`${SEARCHING_PREFIX}${uid}`);
+  }
+}
+
+async function isUserSearching(uid) {
+  if (!uid) return false;
+  return !!(await redis.get(`${SEARCHING_PREFIX}${uid}`));
+}
+
+async function touchUserLastActive(uid, queryFn) {
+  if (!uid || !queryFn) return;
+  try {
+    const acquired = await redis.set(`${LAST_ACTIVE_SYNC_PREFIX}${uid}`, "1", "EX", 300, "NX");
+    if (acquired === "OK") {
+      queryFn("UPDATE users SET last_active_at = NOW() WHERE id = $1", [uid]).catch(() => {});
+    }
+  } catch (e) {}
+}
 
 async function setUserInCall(uid, room) {
   if (!uid) return;
@@ -243,18 +269,20 @@ async function setBroadcastCursor(uid, category, offset) {
 
 async function getBroadcastFilterState(callerUid, candidateIds) {
   if (!candidateIds || candidateIds.length === 0) {
-    return { activeCallMap: new Set(), pairCdMap: new Set(), recvCdMap: new Set(), socketMap: {} };
+    return { activeCallMap: new Set(), searchingMap: new Set(), pairCdMap: new Set(), recvCdMap: new Set(), socketMap: {} };
   }
   const pipe = redis.pipeline();
   for (const id of candidateIds) pipe.get(`${ACTIVE_CALL_PREFIX}${id}`);
   for (const id of candidateIds) pipe.get(`camverz:call_session:${id}`);
   for (const id of candidateIds) pipe.get(`${PAIR_COOLDOWN_PREFIX}${callerUid}:${id}`);
   for (const id of candidateIds) pipe.get(`${RECV_COOLDOWN_PREFIX}${id}`);
+  for (const id of candidateIds) pipe.get(`${SEARCHING_PREFIX}${id}`);
   pipe.hmget(USER_SOCKET_KEY, ...candidateIds);
 
   const results = await pipe.exec();
   const n = candidateIds.length;
   const activeCallMap = new Set();
+  const searchingMap = new Set();
   const pairCdMap = new Set();
   const recvCdMap = new Set();
   const socketMap = {};
@@ -265,13 +293,14 @@ async function getBroadcastFilterState(callerUid, candidateIds) {
     if (activeVal || sessVal) activeCallMap.add(candidateIds[i]);
     if (results[2 * n + i] && results[2 * n + i][1]) pairCdMap.add(candidateIds[i]);
     if (results[3 * n + i] && results[3 * n + i][1]) recvCdMap.add(candidateIds[i]);
+    if (results[4 * n + i] && results[4 * n + i][1]) searchingMap.add(candidateIds[i]);
   }
-  const socketArr = (results[4 * n] && results[4 * n][1]) || [];
+  const socketArr = (results[5 * n] && results[5 * n][1]) || [];
   for (let i = 0; i < n; i++) {
     if (socketArr[i]) socketMap[candidateIds[i]] = socketArr[i];
   }
 
-  return { activeCallMap, pairCdMap, recvCdMap, socketMap };
+  return { activeCallMap, searchingMap, pairCdMap, recvCdMap, socketMap };
 }
 
 async function markBroadcastNotified(callerUid, candidateIds, pairCooldownSec = 600, recvCooldownSec = 20) {
@@ -306,6 +335,9 @@ module.exports = {
   setUserInCall,
   clearUserInCall,
   isUserInCall,
+  setUserSearching,
+  isUserSearching,
+  touchUserLastActive,
   markMatchConnected,
   isMatchConnected,
   getConnectedSet,

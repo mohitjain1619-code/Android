@@ -1,12 +1,14 @@
 const { Pool } = require("pg");
 
+const poolMax = parseInt(process.env.PG_POOL_MAX || "50", 10);
+
 const poolConfig = process.env.DATABASE_URL
   ? {
       connectionString: process.env.DATABASE_URL,
       ssl: process.env.DATABASE_URL.includes("render.com") || process.env.NODE_ENV === "production"
         ? { rejectUnauthorized: false }
         : false,
-      max: 20,
+      max: poolMax,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 5000,
     }
@@ -16,7 +18,7 @@ const poolConfig = process.env.DATABASE_URL
       database: process.env.POSTGRES_DB || "camverz",
       user: process.env.POSTGRES_USER || "camverz",
       password: process.env.POSTGRES_PASSWORD || "camverz_dev_2024",
-      max: 20,
+      max: poolMax,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 5000,
     };
@@ -376,6 +378,11 @@ async function runMigrations() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active_at TIMESTAMPTZ DEFAULT NOW();
       CREATE INDEX IF NOT EXISTS idx_users_is_bot ON users(is_bot);
       CREATE INDEX IF NOT EXISTS idx_users_last_active ON users(last_active_at);
+      CREATE INDEX IF NOT EXISTS idx_users_broadcast_pool
+        ON users (LOWER(TRIM(gender)), last_active_at DESC NULLS LAST, id ASC)
+        WHERE COALESCE(is_bot, false) = false AND COALESCE(notifications_enabled, true) = true;
+      CREATE INDEX IF NOT EXISTS idx_call_logs_caller_created ON call_logs(caller_id, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_call_logs_receiver_created ON call_logs(receiver_id, created_at DESC);
 
       -- Level 4 Retention Push Notification Logs Table
       CREATE TABLE IF NOT EXISTS user_retention_logs (
@@ -419,7 +426,9 @@ async function runMigrations() {
   }
 }
 
-// Trigger migrations
-runMigrations();
+// Trigger migrations only on primary worker in PM2 cluster
+if (!process.env.NODE_APP_INSTANCE || process.env.NODE_APP_INSTANCE === "0") {
+  runMigrations();
+}
 
 module.exports = { pool, query, queryOne, queryMany, healthCheck };
