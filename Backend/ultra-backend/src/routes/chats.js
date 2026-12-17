@@ -404,24 +404,41 @@ router.delete("/messages/:messageId", async (req, res) => {
 });
 
 // ============================================
-// DELETE /chats/:id — Soft-delete chat
+// DELETE /chats/:id — Soft-delete chat (supports both chat.id and other user's userId)
 // ============================================
 router.delete("/:id", async (req, res) => {
   try {
+    const targetId = req.params.id;
+    const myId = req.user.userId;
+
     const chat = await queryOne(
-      "SELECT * FROM chats WHERE id = $1 AND (user1_id = $2 OR user2_id = $2)",
-      [req.params.id, req.user.userId]
+      `SELECT * FROM chats
+       WHERE (id = $1 AND (user1_id = $2 OR user2_id = $2))
+          OR ((user1_id = $2 AND user2_id = $1) OR (user1_id = $1 AND user2_id = $2))
+       LIMIT 1`,
+      [targetId, myId]
     );
     if (!chat) return res.status(404).json({ error: "Chat not found" });
 
-    const field = chat.user1_id === req.user.userId ? "user1_deleted" : "user2_deleted";
-    await query(`UPDATE chats SET ${field} = true WHERE id = $1`, [req.params.id]);
+    const chatId = chat.id;
+    const field = chat.user1_id === myId ? "user1_deleted" : "user2_deleted";
+    await query(`UPDATE chats SET ${field} = true WHERE id = $1`, [chatId]);
 
-    // If both deleted, permanently delete
-    const updated = await queryOne("SELECT * FROM chats WHERE id = $1", [req.params.id]);
-    if (updated.user1_deleted && updated.user2_deleted) {
-      await query("DELETE FROM chats WHERE id = $1", [req.params.id]); // CASCADE deletes messages
-      console.log(`🗑️ Chat ${req.params.id} permanently deleted (both users deleted)`);
+    // Also hide all existing messages in this chat for the deleting user
+    await query(
+      `UPDATE messages
+       SET deleted_for = array_append(COALESCE(deleted_for, '{}'), $1::uuid)
+       WHERE chat_id = $2 AND NOT ($1::uuid = ANY(COALESCE(deleted_for, '{}')))`,
+      [myId, chatId]
+    );
+
+    // If both deleted (or other side is a bot), permanently delete
+    const otherUserId = chat.user1_id === myId ? chat.user2_id : chat.user1_id;
+    const otherUser = await queryOne("SELECT is_bot FROM users WHERE id = $1", [otherUserId]);
+    const updated = await queryOne("SELECT * FROM chats WHERE id = $1", [chatId]);
+    if (updated && ((updated.user1_deleted && updated.user2_deleted) || (otherUser && otherUser.is_bot))) {
+      await query("DELETE FROM chats WHERE id = $1", [chatId]); // CASCADE deletes messages
+      console.log(`🗑️ Chat ${chatId} permanently deleted`);
     }
 
     return res.json({ ok: true });

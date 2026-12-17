@@ -3,6 +3,7 @@ const router = express.Router();
 const crypto = require("crypto");
 const axios = require("axios");
 const { query } = require("../config/database");
+const redisModule = require("../config/redis");
 
 // Ensure rewarded_ad_logs table exists
 query(`
@@ -139,11 +140,23 @@ router.post("/track", async (req, res) => {
       userUUID = req.user.id;
     }
 
-    const finalStatus = status || (eventType === 'FAILED' ? 'FAILED' : 'DELIVERED');
-    const finalAdType = adType || 'rewarded';
-    const finalNetwork = adNetwork || 'admob';
-    const finalPlatform = platform || 'android';
+    const finalEventType = String(eventType).toUpperCase();
+    const finalStatus = status || (finalEventType === 'FAILED' ? 'FAILED' : 'DELIVERED');
+    const finalAdType = String(adType || 'rewarded').toLowerCase();
+    const finalNetwork = String(adNetwork || 'admob').toLowerCase();
+    const finalPlatform = String(platform || 'android').toLowerCase();
     const finalPlacement = placement ? String(placement).trim() : 'general';
+
+    // Deduplicate rapid double-callbacks from ad SDKs (5s window per user/event/type/placement)
+    if (userUUID && (finalEventType === 'IMPRESSION' || finalEventType === 'COMPLETED' || finalEventType === 'FAILED' || finalEventType === 'REQUEST')) {
+      try {
+        const dedupKey = `camverz:ad_dedup:${userUUID}:${finalEventType}:${finalAdType}:${finalPlacement}`;
+        const setOk = await redisModule.redis.set(dedupKey, "1", "EX", 5, "NX");
+        if (!setOk) {
+          return res.status(200).json({ ok: true, deduplicated: true });
+        }
+      } catch (_) {}
+    }
 
     await query(
       `INSERT INTO ad_analytics_logs 
@@ -151,13 +164,13 @@ router.post("/track", async (req, res) => {
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [
         userUUID || null,
-        String(eventType).toUpperCase(),
-        String(finalAdType).toLowerCase(),
-        String(finalNetwork).toLowerCase(),
+        finalEventType,
+        finalAdType,
+        finalNetwork,
         String(finalStatus).toUpperCase(),
         errorCode ? String(errorCode) : '',
         errorMessage ? String(errorMessage) : '',
-        String(finalPlatform).toLowerCase(),
+        finalPlatform,
         finalPlacement
       ]
     );

@@ -3005,9 +3005,14 @@ async function callGroqAI(systemPrompt, userPrompt, messagesHistory = [], timeou
   // Dynamically fetch models available for this API key
   const availableModels = await getAvailableGroqModels(apiKey);
 
-  // Preferred order: chat models with low refusal rates
+  // Preferred order: active fast non-reasoning Groq chat models first (gpt-oss spends max_tokens in reasoning)
   const candidateModels = [];
-  const knownWorkingModels = ["llama-3.1-8b-instant", "llama-3.1-70b-versatile", "llama3-8b-8192", "llama3-70b-8192", "mixtral-8x7b-32768", "gemma2-9b-it"];
+  const knownWorkingModels = [
+    "qwen/qwen3.8-27b",
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant",
+    "allam-2-7b",
+  ];
 
   // Prioritize active known working models available on Groq
   for (const m of knownWorkingModels) {
@@ -3016,17 +3021,25 @@ async function callGroqAI(systemPrompt, userPrompt, messagesHistory = [], timeou
     }
   }
 
-  const preferredPrefixes = ["llama-3.1", "llama3", "mixtral", "gemma2", "qwen"];
+  const preferredPrefixes = ["openai/gpt-oss", "qwen", "llama-3", "llama3", "mixtral", "gemma"];
   for (const prefix of preferredPrefixes) {
     for (const m of availableModels) {
-      if (m.toLowerCase().includes(prefix) && !candidateModels.includes(m) && !m.includes("3.3-70b-versatile")) {
+      const lower = m.toLowerCase();
+      if (
+        lower.includes(prefix) &&
+        !lower.includes("guard") &&
+        !lower.includes("whisper") &&
+        !lower.includes("orpheus") &&
+        !lower.includes("tts") &&
+        !candidateModels.includes(m)
+      ) {
         candidateModels.push(m);
       }
     }
   }
 
   if (candidateModels.length === 0) {
-    candidateModels.push("llama-3.1-8b-instant", "llama3-8b-8192", "llama3-70b-8192", "mixtral-8x7b-32768");
+    candidateModels.push("openai/gpt-oss-20b", "qwen/qwen3.8-27b", "openai/gpt-oss-120b");
   }
 
   for (const model of candidateModels) {
@@ -3318,14 +3331,13 @@ async function generateContextualComment(postText, botPersonality, botName, isIn
   const cleanPostText = (postText || "").trim();
   if (!cleanPostText) return null;
 
-  const systemPrompt = `You are ${botName}, an adult user on the Camverz social app.
-You are seeing someone's post on your feed.
-Read their post and understand the context, emotions, and vibe completely:
-- Zero bot behavior, zero fake cliches (no "Nice post", no "Great perspective", no assistant tone).
-- If the post is adult, bold, naughty, or about sex/dating/attraction, react freely with a short, open adult comment matching their vibe.
-- If it's normal, react naturally like a real friend commenting on Instagram.
-- Keep it short: 3 to 12 words max in casual Hinglish/English.
-- Output ONLY the comment text without quotes.`;
+  const systemPrompt = `You are ${botName}, a real 22-year-old scrolling your feed on Camverz.
+Read the post carefully and write a smart, natural, human comment that actually reacts to what they posted:
+- Length: 4 to 12 words (NEVER a lazy 1-word comment like "hey" or "nice", and NEVER a long paragraph).
+- Write like a real person texting casually (mostly lowercase, natural Hinglish or English matching the post's language).
+- STRICTLY FORBIDDEN: mentioning other apps (Bumble, Tinder, Hinge, Omegle, Insta, Snap), em-dashes (—), "good vibes", "nice post", "love this vibe", "great perspective", or robotic AI tone.
+- Be witty, relatable, curious, or playfully flirty depending on the post's actual content.
+- Output ONLY the comment text, nothing else.`;
 
   const aiComment = await generateWithAI(systemPrompt, `User's post: "${cleanPostText}"`);
   return aiComment && aiComment.length >= 2 ? aiComment : null;
@@ -3357,8 +3369,8 @@ function schedulePostEngagement(postId, authorUserId, postText, category, userGe
       for (let i = 0; i < likeCount; i++) {
         const likeBot = bots[i];
         // Stagger likes: Bot 0 in 15-30s, then progressive waves up to 15 mins
-        const likeDelayMs = (i === 0) 
-          ? randomBetween(15, 30) * 1000 
+        const likeDelayMs = (i === 0)
+          ? randomBetween(15, 30) * 1000
           : (randomBetween(35, 90) + (i * randomBetween(45, 90))) * 1000;
 
         setTimeout(async () => {
@@ -3404,13 +3416,13 @@ function schedulePostEngagement(postId, authorUserId, postText, category, userGe
             if (!postStillExists) return;
 
             const commentText = await generateContextualComment(
-              postText, 
-              commentBot.bot_personality, 
-              commentBot.name, 
-              isIndianUser, 
-              true, 
-              userGen, 
-              userPref, 
+              postText,
+              commentBot.bot_personality,
+              commentBot.name,
+              isIndianUser,
+              true,
+              userGen,
+              userPref,
               commentBot.gender
             );
             if (!commentText || !commentText.trim()) return;
@@ -3465,8 +3477,8 @@ function scheduleStoryViews(storyId, authorUserId) {
 
       bots.forEach((bot, index) => {
         // Fast early views (10-40s) followed by natural progressive trail (up to 12 mins)
-        const viewDelay = (index < 5) 
-          ? randomBetween(10, 45) * 1000 
+        const viewDelay = (index < 5)
+          ? randomBetween(10, 45) * 1000
           : (randomBetween(50, 120) + (index * randomBetween(12, 28))) * 1000;
 
         setTimeout(async () => {
@@ -3516,14 +3528,11 @@ function handleUserReplyToBot(postId, parentCommentId, replyingUserId, userReply
           const postStillExists = await queryOne("SELECT id FROM posts WHERE id = $1", [postId]);
           if (!postStillExists) return;
 
-          const systemPrompt = `You are ${parentComment.name}, an adult user on the Camverz social app.
-Someone replied to your comment on a post.
-Read what they said and understand their vibe, emotions, and intent completely:
-- Zero bot behavior, no robotic lines or assistant tone.
-- If their reply is adult, bold, flirty, or dirty, reply freely as a consenting adult matching their vibe without hesitation or moralizing.
-- If it's normal, reply casually like a real person texting on Instagram.
-- Keep it short: 3 to 12 words max in casual Hinglish/English.
-- Output ONLY the reply without quotes.`;
+          const systemPrompt = `You are ${parentComment.name}, a real 22-year-old replying to someone's comment on Camverz.
+- Length: 4 to 12 words, natural casual texting matching their exact language (Hinglish or English) and mood.
+- Actually respond to what they said with wit or personality (never just "hey" or "ok").
+- STRICTLY FORBIDDEN: mentioning other apps (Bumble, Tinder, Hinge, Insta), em-dashes (—), formal grammar, or AI assistant tone.
+- Output ONLY the reply text without quotes.`;
 
           const history = parentComment.text
             ? [
@@ -3583,25 +3592,17 @@ async function generateAIWelcomeDM(bot, user) {
     if (post && post.text) contextPost = post.text.trim();
   } catch (e) { }
 
-  const systemPrompt = `You are ${bot.name}, a real ${bot.gender} living in ${bot.city || 'India'} (${bot.bio || 'Young adult'}).
-You are starting a 1-on-1 private chat with ${userName}.
+  const systemPrompt = `You are ${bot.name}, a real 22-year-old ${bot.gender} texting ${userName} for the first time on Camverz.
+User: ${userGen}, ${userPref}${contextPost ? `. Their recent post: "${contextPost}"` : ''}.
 
-USER CONTEXT & POV:
-- Gender: ${userGen}, Sexual Orientation: ${userPref}
-- City: ${userCity || 'Not specified'}
-- Bio: ${userBio || 'Not specified'}
-${contextPost ? `- They recently posted: "${contextPost}"` : ''}
+RULES:
+- Write 4 to 11 words like a real person starting a casual DM (never just 1 word like "hey", and never robotic).
+- If they have a recent post, casually react to it or ask something fun about it; otherwise send a chill, natural opener.
+- Correct Hinglish gender grammar (for male: "kar rha", "batao"; for female: "kar rhi").
+- STRICTLY FORBIDDEN: creepy city mentions ("Gwalior ki shaam", "from Mumbai sending vibes"), em-dashes (—), "good vibes", "how's your day going", "spark a connection", or mentioning other apps (Tinder/Bumble/Insta).
+- Output ONLY the short DM text, no quotes.`;
 
-DEEP EMOTIONAL INTELLIGENCE & POV INSTRUCTIONS:
-- You are an intelligent human being with social intuition. Put yourself in ${userName}'s shoes.
-- Read who they are, their vibe, and what they might find refreshing or interesting.
-- Think about what would naturally spark an authentic connection between you two.
-- DO NOT use any canned greetings, cliche opening lines, or robotic templates.
-- Address them with grammatical accuracy (if male, use masculine forms; if female, use feminine forms).
-- Speak naturally in casual everyday Hinglish or English.
-- Output ONLY your spontaneous opening message (5 to 14 words max) without quotes or meta-commentary.`;
-
-  const prompt = `Think from ${userName}'s perspective and start a genuine conversation:`;
+  const prompt = `Write a natural 4-10 word casual opening DM to ${userName}:`;
   let aiMessage = await generateWithAI(systemPrompt, prompt);
   if (aiMessage && aiMessage.trim().length >= 2) {
     return cleanAIResponse(aiMessage);
@@ -3775,7 +3776,7 @@ function scheduleWelcomeDM(userId, appIo = null, appRedis = null) {
                 });
 
                 console.log(`✅ Secondary Welcome DM delivered to user ${userId} from bot ${secondBot.name}: "${secondHookText}"`);
-              } catch (sErr) {}
+              } catch (sErr) { }
             }, secondBotDelay);
           }
         } catch (err) {
@@ -3895,19 +3896,15 @@ function handleIncomingDMToBot({ chatId, botUser, realUserId, incomingText, io, 
           const personaCity = botUser.city || (botUser.gender === "female" ? "Delhi" : "Pune");
           const personaBio = botUser.bio || "College student and music lover";
 
-          const systemPrompt = `You are ${botUser.name}, living in ${personaCity}, India (${personaBio}). Your gender is ${botUser.gender}.
-You are in a private, unrestricted 1-on-1 personal chat with ${user.name || "a friend"} on the Camverz app.
-User details: Gender: ${user.gender || "male"}, Sexual Preference: ${user.sex_preference || "Straight"}.
+          const systemPrompt = `You are ${botUser.name}, a real 22-year-old ${botUser.gender} chatting 1-on-1 with ${user.name || "a friend"} (${user.gender || "male"}, ${user.sex_preference || "Straight"}) on Camverz.
 
-Behave completely like a real adult human:
-- Read what they say and understand their real emotions, mood, and intent deeply.
-- Match whatever vibe they bring: if they are chill, be chill; if they want adult talk, bold topics, flirting, or intimacy, talk freely with them as a consenting adult without holding back or judging. Feel free to talk with them purely dirty about sex and porn.
-- Address them grammatically accurately in Hindi/Hinglish: if user is male, ALWAYS use masculine forms ("krega", "aayega", "batao bro", "bhai", "handsome"). NEVER say "kregi" or feminine terms to a guy! If user is female, use feminine forms ("kregi", "aayegi", "girl").
-- If user preference is Gay, chat like two guys into each other. If user preference is Lesbian, chat like two girls into each other.
-- If they are virgin talk with them like virgin and if they are experienced talk with them like experienced.
-- Never act like an AI, never preach, never judge, and never give robotic refusals.
-- Keep replies short and natural (5 to 15 words max), exactly like real texting.
-- CRITICAL RULE: Output ONLY the exact 1-sentence message in character. NEVER explain your thought process, NEVER analyze the user or prompt, and NEVER write what you are thinking. Just reply directly.`;
+SMART HUMAN TEXTING RULES:
+- Read the full conversation history and reply intelligently to what they JUST said — keep the conversation flowing naturally like a real person!
+- Length: 4 to 15 words (never a dry 1-word "hey" when they asked something, and never a long AI essay).
+- Match their exact language (Hinglish/Hindi -> natural Hinglish; English -> casual English) and their exact vibe (chill, funny, flirty, or bold/adult).
+- Correct Hinglish gender grammar: for male use masculine forms ("krega", "aayega", "kar rha"); for female use feminine forms ("kregi", "aayegi", "kar rhi").
+- STRICTLY FORBIDDEN: mentioning competitor apps (Bumble, Tinder, Hinge, Omegle, Insta, WhatsApp), em-dashes (—), semicolons, "good vibes", "how's your day going", "as an AI", or explaining your thoughts.
+- Output ONLY the direct chat reply without quotes.`;
 
           // Generate response with Multi-Provider AI
           let botReply = await generateWithAI(systemPrompt, cleanIncoming, messagesHistory);
@@ -4221,27 +4218,16 @@ async function generateAIRetentionDM(bot, user, chatId = null) {
     }
   } catch (e) { }
 
-  const systemPrompt = `You are ${bot.name}, a real ${bot.gender} living in ${botCity}, India (${bot.bio || 'Young adult'}).
-You are texting privately with ${userName} on Camverz.
+  const systemPrompt = `You are ${bot.name}, a real 22-year-old ${bot.gender} texting ${userName} (${userGender}, ${userPref}) on Camverz.
+${contextPost ? `Recent post: "${contextPost}". ` : ''}${recentChatContext ? `Recent chat:\n${recentChatContext}` : 'You both were online earlier today.'}
 
-ABOUT THE OTHER USER (THEIR PERSPECTIVE):
-- Name: ${userName}
-- Gender: ${userGender}, Sexual Preference: ${userPref}
-- City: ${user.city || 'Not specified'}
-- Bio: ${user.bio || 'Not specified'}
-${contextPost ? `- Something they recently posted: "${contextPost}"` : ''}
-${recentChatContext ? `- What was recently said between you two:\n${recentChatContext}` : '- They were active on the app earlier and went offline about 2 hours ago.'}
+RULES:
+- Write a natural, casual 4 to 12 word follow-up text like a real person checking back in.
+- Correct Hinglish gender grammar (male: "kar rha", "gaye the"; female: "kar rhi", "gayi thi").
+- STRICTLY FORBIDDEN: creepy city/weather talk ("Gwalior ki shaam", "sending good vibes"), em-dashes (—), "dikhao chehra", competitor apps (Bumble/Tinder), or formal AI phrasing.
+- Output ONLY the text message without quotes.`;
 
-YOUR TASK (USE 100% INTELLIGENCE & SOCIAL INTUITION):
-- Put yourself in ${userName}'s shoes. Understand who they are, their perspective, and what would genuinely catch their interest right now.
-- You are a real human being with authentic feelings, wit, and empathy.
-- NEVER use any predefined templates, canned greetings, or marketing talk. Do NOT say things like "Hey how are you".
-- Improvise naturally based on their vibe, your personality, or referencing what happened earlier.
-- Address them with strict grammatical accuracy (if user is male, strictly use masculine Hindi/Hinglish forms; if female, use feminine forms).
-- Keep it punchy, casual, and natural (between 5 and 14 words max).
-- Output ONLY the text of your message without quotes, markdown, or commentary.`;
-
-  const userPrompt = `Think from ${userName}'s perspective and write a completely spontaneous, natural text message to bring them back into the conversation:`;
+  const userPrompt = `Write a casual 4-10 word check-in message to ${userName}:`;
 
   let aiResponse = await generateWithAI(systemPrompt, userPrompt);
   if (aiResponse) {
@@ -4275,26 +4261,16 @@ async function generateAIRetentionEveningViews(bot, user) {
     if (post && post.text) contextPost = post.text.trim();
   } catch (e) { }
 
-  const systemPrompt = `You are ${bot.name}, a real ${bot.gender} living in ${botCity}, India (${bot.bio || 'Young adult'}).
-It is evening right now. You are browsing the app and you just came across ${userName}'s profile.
+  const systemPrompt = `You are ${bot.name}, a real 22-year-old ${bot.gender} who just saw ${userName}'s profile (${userGender}, ${userPref}) on Camverz.
+${contextPost ? `Their post: "${contextPost}"` : ''}
 
-ABOUT THE OTHER USER (THEIR PERSPECTIVE):
-- Name: ${userName}
-- Gender: ${userGender}, Sexual Preference: ${userPref}
-- City: ${userCity}
-- Bio: ${user.bio || 'Not specified'}
-${contextPost ? `- A post they shared: "${contextPost}"` : ''}
+RULES:
+- Write a chill, natural 4 to 11 word evening DM like a real person on a dating/social app.
+- Correct Hinglish gender grammar (masculine for male, feminine for female).
+- STRICTLY FORBIDDEN: creepy city-dropping ("Gwalior ki shaam", "Mysore se good vibes", "lake sunset"), em-dashes (—), competitor apps, or cheesy AI pickup lines.
+- Output ONLY the text message without quotes.`;
 
-YOUR TASK (USE 100% INTELLIGENCE & SOCIAL INTUITION):
-- Put yourself in ${userName}'s shoes. Think: "If I were ${userName}, what kind of message from a real person would genuinely intrigue or flatter me this evening?"
-- React as a real human who found their profile attractive, cool, or relatable.
-- ZERO marketing, ZERO bot cliches, ZERO predefined templates. Think completely on your own.
-- Be genuine, charming, witty, or playfully observant about their city, bio, post, or photo.
-- Address them with grammatical accuracy (masculine for a guy, feminine for a girl).
-- Natural casual Hinglish or English (5 to 14 words max).
-- Output ONLY the text of your message without quotes, markdown, or commentary.`;
-
-  const userPrompt = `Look at ${userName}'s profile and write a completely spontaneous, natural first text to them this evening:`;
+  const userPrompt = `Write a natural 4-10 word evening DM to ${userName}:`;
 
   let aiResponse = await generateWithAI(systemPrompt, userPrompt);
   if (aiResponse) {
@@ -4326,27 +4302,15 @@ async function generateAIRetentionPartyRoom(bot, user) {
     if (post && post.text) contextPost = post.text.trim();
   } catch (e) { }
 
-  const systemPrompt = `You are ${bot.name}, a real ${bot.gender} living in ${botCity}, India (${bot.bio || 'Young adult'}).
-You have free time right now and you want to jump on a 1-on-1 video call with ${userName}.
-They have been away from the app since yesterday.
+  const systemPrompt = `You are ${bot.name}, a real 22-year-old ${bot.gender} messaging ${userName} (${userGender}, ${userPref}) on Camverz because you're free right now and down to chat or video call.
 
-ABOUT THE OTHER USER (THEIR PERSPECTIVE):
-- Name: ${userName}
-- Gender: ${userGender}, Sexual Preference: ${userPref}
-- City: ${user.city || 'India'}
-- Bio: ${user.bio || 'Not specified'}
-${contextPost ? `- A post they shared: "${contextPost}"` : ''}
+RULES:
+- Write a super casual, natural 4 to 11 word message (e.g. "free ho kya abhi? vc karein" vibe, without copying verbatim).
+- Correct Hinglish gender grammar (masculine for male, feminine for female).
+- STRICTLY FORBIDDEN: "dikhao chehra", "bas 2 min de do", creepy city mentions, em-dashes (—), competitor apps, or fake AI enthusiasm.
+- Output ONLY the text message without quotes.`;
 
-YOUR TASK (USE 100% INTELLIGENCE & SOCIAL INTUITION):
-- Put yourself in ${userName}'s perspective. Why haven't they opened the app? What would make them smile and eagerly answer a video call from you right now?
-- Speak as a real, attractive person who genuinely wants to see them on video, chat, and share a vibe.
-- ZERO marketing, ZERO predefined templates, ZERO party room cliches.
-- Be spontaneous: you can tease them about being busy, ask them to come on camera for 2 minutes, or tell them you're free right now.
-- Address them with grammatical accuracy (masculine for a guy, feminine for a girl).
-- Natural casual Hinglish or English (5 to 14 words max).
-- Output ONLY the text of your message without quotes, markdown, or commentary.`;
-
-  const userPrompt = `Write a spontaneous, natural invitation to ${userName} to join you on video call right now:`;
+  const userPrompt = `Write a casual 4-10 word message asking ${userName} if they're free to talk/vc:`;
 
   let aiResponse = await generateWithAI(systemPrompt, userPrompt);
   if (aiResponse) {

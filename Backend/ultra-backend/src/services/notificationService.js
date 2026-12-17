@@ -187,7 +187,8 @@ class NotificationService {
           data: stringifiedData,
           android: {
             priority: "high",
-            ttl: 20000,
+            ttl: type === "call" ? 45000 : 20000,
+            directBootOk: true,
           },
         };
       } else {

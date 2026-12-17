@@ -181,27 +181,34 @@ router.post("/google", async (req, res) => {
       console.log(`✅ New user created: ${user.id} (${email}) | Country: ${user.country || 'Not Set'} | City: ${user.city || 'Not Set'}`);
     }
 
-      // Track affiliate signup if referred
+      // Track affiliate signup if referred (only for new users or accounts < 24h old; never self-referral)
       const finalRef = affiliateRef || ref || req.body.refCode;
-      if (finalRef) {
+      if (finalRef && user) {
         try {
           const refCode = String(finalRef).trim().toUpperCase();
-          const aff = await queryOne(
-            "SELECT * FROM affiliates WHERE UPPER(code) = $1",
-            [refCode]
-          );
-          if (aff) {
-            const existingSignup = await queryOne(
-              "SELECT * FROM affiliate_signups WHERE referred_user_id = $1",
-              [user.id]
+          const userAgeMs = user.created_at ? (Date.now() - new Date(user.created_at).getTime()) : 0;
+          const isEligibleNewSignup = isNewUser || userAgeMs < 24 * 60 * 60 * 1000;
+
+          if (isEligibleNewSignup && refCode.length >= 2) {
+            const aff = await queryOne(
+              "SELECT * FROM affiliates WHERE UPPER(code) = $1 AND LOWER(status) IN ('approved', 'active')",
+              [refCode]
             );
-            if (!existingSignup) {
-              await queryOne(
-                `INSERT INTO affiliate_signups (affiliate_id, referred_user_id, ref_code_used)
-                 VALUES ($1, $2, $3)`,
-                [aff.id, user.id, refCode]
+            if (aff && String(aff.user_id) !== String(user.id)) {
+              const existingSignup = await queryOne(
+                "SELECT 1 FROM affiliate_signups WHERE referred_user_id = $1",
+                [user.id]
               );
-              console.log(`[Affiliate] Referral Signup: User ${user.id} referred by code ${refCode}`);
+              if (!existingSignup) {
+                await queryOne(
+                  `INSERT INTO affiliate_signups (affiliate_id, referred_user_id, ref_code_used)
+                   VALUES ($1, $2, $3)
+                   ON CONFLICT (referred_user_id) DO NOTHING
+                   RETURNING id`,
+                  [aff.id, user.id, aff.code]
+                );
+                console.log(`[Affiliate] Referral Signup: User ${user.id} referred by code ${aff.code}`);
+              }
             }
           }
         } catch (affErr) {

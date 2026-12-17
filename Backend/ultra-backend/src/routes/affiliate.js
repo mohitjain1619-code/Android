@@ -195,36 +195,46 @@ router.post("/track-click", async (req, res) => {
       return res.status(400).json({ error: "Code is required" });
     }
 
-    const affCode = code.trim().toUpperCase();
+    // Ignore automated link-preview bots & crawlers (Instagram/WhatsApp/Telegram/Googlebot)
+    const ua = String(userAgent || req.headers["user-agent"] || "").trim();
+    const uaLower = ua.toLowerCase();
+    if (/bot|crawler|spider|facebookexternalhit|whatsapp|telegrambot|twitterbot|slackbot|discordbot|preview|curl|wget|headless|lighthouse/i.test(uaLower)) {
+      return res.json({ tracked: false, reason: "Bot/preview ignored" });
+    }
+
+    const affCode = String(code).trim().toUpperCase();
     const aff = await queryOne(
-      "SELECT * FROM affiliates WHERE UPPER(code) = $1",
+      "SELECT * FROM affiliates WHERE UPPER(code) = $1 AND LOWER(status) IN ('approved', 'active')",
       [affCode]
     );
 
     if (!aff) {
-      return res.json({ tracked: false, reason: "Invalid creator code" });
+      return res.json({ tracked: false, reason: "Invalid or unapproved creator code" });
     }
 
     // Clean IP extraction handling Cloudflare & Reverse Proxies
     const rawIp = req.headers["cf-connecting-ip"] || 
                   (req.headers["x-forwarded-for"] ? req.headers["x-forwarded-for"].split(",")[0].trim() : null) || 
                   req.ip || "127.0.0.1";
-    const ipHash = crypto.createHash("sha256").update(rawIp).digest("hex");
+    // Combine IP + UA prefix so different devices behind Indian carrier CGNAT (Jio/Airtel) count separately
+    const ipHash = crypto.createHash("sha256").update(`${rawIp}|${ua.slice(0, 120)}`).digest("hex");
 
-    // Check if this device has already clicked this affiliate's link (1 unique click per user device)
+    // Deduplicate per device within 24 hours (prevents refresh inflation without blocking future visits forever)
     const existingClick = await queryOne(
-      "SELECT 1 FROM affiliate_clicks WHERE affiliate_id = $1 AND ip_hash = $2 LIMIT 1",
+      `SELECT 1 FROM affiliate_clicks
+       WHERE affiliate_id = $1 AND ip_hash = $2 AND created_at >= NOW() - INTERVAL '24 hours'
+       LIMIT 1`,
       [aff.id, ipHash]
     );
 
     if (existingClick) {
-      return res.json({ tracked: false, reason: "Click already registered from this device" });
+      return res.json({ tracked: false, reason: "Click already registered from this device in last 24h" });
     }
 
     await query(
       `INSERT INTO affiliate_clicks (affiliate_id, ip_hash, user_agent, referrer)
        VALUES ($1, $2, $3, $4)`,
-      [aff.id, ipHash, userAgent || null, referrer || null]
+      [aff.id, ipHash, ua || null, referrer || null]
     );
 
     console.log(`[Affiliate Click] Tracked click for code ${aff.code} from IP ${rawIp}`);
@@ -660,7 +670,7 @@ router.get("/me", requireAuth, async (req, res) => {
     } catch (e) {}
 
     try {
-      const salesRes = await queryOne("SELECT COUNT(*)::int as count FROM affiliate_sales WHERE affiliate_id = $1 AND status IN ('confirmed', 'refunded')", [aff.id]);
+      const salesRes = await queryOne("SELECT COUNT(*)::int as count FROM affiliate_sales WHERE affiliate_id = $1 AND status = 'confirmed'", [aff.id]);
       totalSales = salesRes ? salesRes.count : 0;
     } catch (e) {}
 
@@ -671,24 +681,25 @@ router.get("/me", requireAuth, async (req, res) => {
 
     try {
       const earningsRes = await queryOne("SELECT COALESCE(SUM(commission_amount), 0)::float as sum FROM affiliate_sales WHERE affiliate_id = $1 AND status IN ('confirmed', 'refunded')", [aff.id]);
-      totalEarnings = earningsRes ? earningsRes.sum : 0.0;
+      totalEarnings = earningsRes ? Math.round(earningsRes.sum * 100) / 100 : 0.0;
     } catch (e) {}
 
     try {
       const clawbackRes = await queryOne("SELECT COALESCE(SUM(commission_clawback), 0)::float as sum FROM affiliate_sales WHERE affiliate_id = $1 AND status = 'refunded'", [aff.id]);
-      totalClawback = clawbackRes ? clawbackRes.sum : 0.0;
+      totalClawback = clawbackRes ? Math.round(clawbackRes.sum * 100) / 100 : 0.0;
     } catch (e) {}
 
-    const netEarnings = Math.max(0, parseFloat((totalEarnings - totalClawback).toFixed(2)));
+    const netEarnings = Math.max(0, Math.round((totalEarnings - totalClawback) * 100) / 100);
 
     try {
       const paidRes = await queryOne("SELECT COALESCE(SUM(amount), 0)::float as sum FROM affiliate_payouts WHERE affiliate_id = $1 AND status = 'completed'", [aff.id]);
-      totalPaid = paidRes ? paidRes.sum : 0.0;
+      totalPaid = paidRes ? Math.round(paidRes.sum * 100) / 100 : 0.0;
     } catch (e) {}
 
-    const pendingPayout = Math.max(0, parseFloat((netEarnings - totalPaid).toFixed(2)));
+    const pendingPayout = Math.max(0, Math.round((netEarnings - totalPaid) * 100) / 100);
 
-    const conversionRate = totalClicks > 0 ? parseFloat((totalSales / totalClicks * 100).toFixed(1)) : 0;
+    const conversionRate = totalClicks > 0 ? parseFloat(((totalSales / totalClicks) * 100).toFixed(1)) : 0;
+    const signupRate = totalClicks > 0 ? parseFloat(((totalSignups / totalClicks) * 100).toFixed(1)) : 0;
 
     // Recent Sales
     let salesList = [];
@@ -762,21 +773,39 @@ router.get("/me", requireAuth, async (req, res) => {
     let totalBoys = 0;
     let totalGirls = 0;
     let verifiedGirls = 0;
+    let totalTalk30d = 0;
+    let totalTalk7d = 0;
 
     try {
       let signupsList = [];
       try {
         signupsList = await queryMany(
           `SELECT s.referred_user_id, u.name, u.email, u.gender, u.verified, u.created_at,
-                  (SELECT plan_purchased FROM affiliate_sales WHERE referred_user_id = u.id AND status = 'confirmed' ORDER BY created_at DESC LIMIT 1) as plan_purchased,
-                  (SELECT COALESCE(SUM(amount_paid), 0) FROM affiliate_sales WHERE referred_user_id = u.id AND status = 'confirmed') as total_paid
+                  (SELECT plan_purchased FROM affiliate_sales WHERE referred_user_id = u.id AND affiliate_id = $1 AND status = 'confirmed' ORDER BY created_at DESC LIMIT 1) as plan_purchased,
+                  (SELECT COALESCE(SUM(amount_paid), 0) FROM affiliate_sales WHERE referred_user_id = u.id AND affiliate_id = $1 AND status = 'confirmed') as total_paid,
+                  (SELECT COALESCE(SUM(commission_amount - COALESCE(commission_clawback, 0)), 0) FROM affiliate_sales WHERE referred_user_id = u.id AND affiliate_id = $1 AND status IN ('confirmed', 'refunded')) as total_commission,
+                  COALESCE((SELECT ROUND(SUM(duration_seconds) / 60.0) FROM call_logs WHERE (caller_id = u.id OR receiver_id = u.id) AND created_at >= NOW() - INTERVAL '30 days'), 0)::int as talk_30d,
+                  COALESCE((SELECT ROUND(SUM(duration_seconds) / 60.0) FROM call_logs WHERE (caller_id = u.id OR receiver_id = u.id) AND created_at >= NOW() - INTERVAL '7 days'), 0)::int as talk_7d
            FROM affiliate_signups s
            JOIN users u ON s.referred_user_id = u.id
            WHERE s.affiliate_id = $1
            ORDER BY s.created_at DESC`,
           [aff.id]
         );
-      } catch (e) {}
+      } catch (e) {
+        // Fallback if call_logs query fails
+        signupsList = await queryMany(
+          `SELECT s.referred_user_id, u.name, u.email, u.gender, u.verified, u.created_at,
+                  (SELECT plan_purchased FROM affiliate_sales WHERE referred_user_id = u.id AND affiliate_id = $1 AND status = 'confirmed' ORDER BY created_at DESC LIMIT 1) as plan_purchased,
+                  (SELECT COALESCE(SUM(amount_paid), 0) FROM affiliate_sales WHERE referred_user_id = u.id AND affiliate_id = $1 AND status = 'confirmed') as total_paid,
+                  (SELECT COALESCE(SUM(commission_amount - COALESCE(commission_clawback, 0)), 0) FROM affiliate_sales WHERE referred_user_id = u.id AND affiliate_id = $1 AND status IN ('confirmed', 'refunded')) as total_commission
+           FROM affiliate_signups s
+           JOIN users u ON s.referred_user_id = u.id
+           WHERE s.affiliate_id = $1
+           ORDER BY s.created_at DESC`,
+          [aff.id]
+        );
+      }
 
       referredUsers = (signupsList || []).map(su => {
         const g = (su.gender || "").toLowerCase();
@@ -786,28 +815,36 @@ router.get("/me", requireAuth, async (req, res) => {
         } else if (g.includes("male") || g.includes("boy") || g.includes("man")) {
           totalBoys++;
         }
+        const t30 = parseInt(su.talk_30d || 0, 10);
+        const t7 = parseInt(su.talk_7d || 0, 10);
+        totalTalk30d += t30;
+        totalTalk7d += t7;
+        const paidAmt = parseFloat(parseFloat(su.total_paid || 0).toFixed(2));
+        const commAmt = Math.max(0, parseFloat(parseFloat(su.total_commission || 0).toFixed(2)));
         return {
           userId: su.referred_user_id,
           name: su.name || "Anonymous User",
           email: su.email || "N/A",
           gender: su.gender || "Unspecified",
           verified: !!su.verified,
-          plan: su.plan_purchased ? "Paid" : "Free",
+          plan: (su.plan_purchased || paidAmt > 0) ? "Paid" : "Free",
           planName: su.plan_purchased || "N/A",
-          totalPaid: parseFloat(parseFloat(su.total_paid || 0).toFixed(2)),
-          talkTimeMins30d: 0,
-          talkTimeMins7d: 0,
+          totalPaid: paidAmt,
+          totalCommission: commAmt,
+          talkTimeMins30d: t30,
+          talkTimeMins7d: t7,
           joinedAt: su.created_at ? new Date(su.created_at).toISOString().split("T")[0] : "N/A"
         };
       });
     } catch (e) {}
 
+    const refCount = referredUsers.length || 1;
     const analyticsSummary = {
       total_boys: totalBoys,
       total_girls: totalGirls,
       verified_girls: verifiedGirls,
-      average_30d_talktime_mins: 0,
-      average_7d_talktime_mins: 0
+      average_30d_talktime_mins: referredUsers.length > 0 ? Math.round(totalTalk30d / refCount) : 0,
+      average_7d_talktime_mins: referredUsers.length > 0 ? Math.round(totalTalk7d / refCount) : 0
     };
 
     return res.json({
@@ -847,7 +884,8 @@ router.get("/me", requireAuth, async (req, res) => {
         net_earnings: netEarnings,
         total_paid: totalPaid,
         pending_payout: pendingPayout,
-        conversion_rate: conversionRate
+        conversion_rate: conversionRate,
+        signup_rate: signupRate
       },
       recent_sales: salesList,
       payouts: payoutList,
@@ -942,7 +980,9 @@ router.post("/webhook/razorpay", async (req, res) => {
         planNameFormatted = isAdFree ? `VIP Ad-Free Pass (${durationDays}d)` : `VIP Pass With Ads (${durationDays}d)`;
       }
       
-      const expiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000);
+      const existingExpiryMs = user.plan_expires_at ? new Date(user.plan_expires_at).getTime() : 0;
+      const baseTimeMs = Math.max(Date.now(), existingExpiryMs);
+      const expiresAt = new Date(baseTimeMs + durationDays * 24 * 60 * 60 * 1000);
       const startedAt = new Date();
 
       await query(
@@ -954,25 +994,58 @@ router.post("/webhook/razorpay", async (req, res) => {
       console.log(`[Webhook] ✅ Activated plan "${planNameFormatted}" for ${user.email} (valid for ${durationDays} days, expires: ${expiresAt.toISOString()})`);
 
 
-      // Track conversion
-      const signup = await queryOne("SELECT * FROM affiliate_signups WHERE referred_user_id = $1", [user.id]);
+      // Track conversion: primary via affiliate_signups, fallback via Razorpay notes.affiliateRef / notes.ref
+      let signup = await queryOne("SELECT * FROM affiliate_signups WHERE referred_user_id = $1", [user.id]);
+      let aff = null;
+      let refCodeUsed = signup ? signup.ref_code_used : null;
+
       if (signup) {
-        const aff = await queryOne("SELECT * FROM affiliates WHERE id = $1 AND status = 'approved'", [signup.affiliate_id]);
-        if (aff) {
-          const commission = parseFloat((amountInr * aff.commission_rate).toFixed(2));
-          const planName = notes.plan_name || notes.product_name || "premium_call";
-
-          await query(
-            `INSERT INTO affiliate_sales 
-               (affiliate_id, referred_user_id, razorpay_payment_id, razorpay_order_id, plan_purchased, 
-                amount_paid, commission_amount, commission_rate, cookie_ref, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'confirmed')`,
-            [aff.id, user.id, paymentId, orderId || null, planName, amountInr, commission, aff.commission_rate, signup.ref_code_used]
+        aff = await queryOne(
+          "SELECT * FROM affiliates WHERE id = $1 AND LOWER(status) IN ('approved', 'active')",
+          [signup.affiliate_id]
+        );
+      } else {
+        const noteRef = String(notes.affiliateRef || notes.ref || notes.refCode || "").trim().toUpperCase();
+        if (noteRef) {
+          const noteAff = await queryOne(
+            "SELECT * FROM affiliates WHERE UPPER(code) = $1 AND LOWER(status) IN ('approved', 'active')",
+            [noteRef]
           );
-
-          console.log(`[Affiliate Webhook] Commission of ₹${commission} recorded for affiliate ${aff.code} (from customer: ${email})`);
-          return res.json({ status: "recorded", affiliate: aff.code, commission });
+          if (noteAff && String(noteAff.user_id) !== String(user.id)) {
+            aff = noteAff;
+            refCodeUsed = noteAff.code;
+            // Persist attribution so future renewals are linked automatically
+            await query(
+              `INSERT INTO affiliate_signups (affiliate_id, referred_user_id, ref_code_used)
+               VALUES ($1, $2, $3)
+               ON CONFLICT (referred_user_id) DO NOTHING`,
+              [aff.id, user.id, refCodeUsed]
+            ).catch(() => {});
+          }
         }
+      }
+
+      // Guard: never credit self-referrals
+      if (aff && String(aff.user_id) === String(user.id)) {
+        console.warn(`[Affiliate Webhook] Blocked self-referral commission for affiliate ${aff.code} (user ${user.id})`);
+        return res.json({ status: "skipped_self_referral" });
+      }
+
+      if (aff) {
+        const rate = parseFloat(aff.commission_rate) || 0.25;
+        const commission = Math.round(amountInr * rate * 100) / 100;
+        const planName = notes.plan_name || notes.product_name || planNameFormatted || "premium_call";
+
+        await query(
+          `INSERT INTO affiliate_sales 
+             (affiliate_id, referred_user_id, razorpay_payment_id, razorpay_order_id, plan_purchased, 
+              amount_paid, commission_amount, commission_rate, cookie_ref, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'confirmed')`,
+          [aff.id, user.id, paymentId, orderId || null, planName, amountInr, commission, rate, refCodeUsed || aff.code]
+        );
+
+        console.log(`[Affiliate Webhook] Commission of ₹${commission} (${Math.round(rate * 100)}%) recorded for affiliate ${aff.code} (from customer: ${email})`);
+        return res.json({ status: "recorded", affiliate: aff.code, commission });
       }
 
       return res.json({ status: "no_affiliate", reason: "Payment recorded but user was not referred" });
@@ -983,9 +1056,7 @@ router.post("/webhook/razorpay", async (req, res) => {
       const refundEntity = payload?.refund?.entity || {};
       const paymentEntity = payload?.payment?.entity || {};
       const paymentId = refundEntity.payment_id || paymentEntity.id;
-      const refundId = refundEntity.id;
-      const refundAmountPaise = refundEntity.amount || 0;
-      const refundAmountInr = refundAmountPaise / 100.0;
+      const refundId = refundEntity.id || `refund_${paymentId}`;
 
       if (!paymentId) {
         return res.json({ status: "skipped", reason: "No payment_id in refund payload" });
@@ -996,9 +1067,18 @@ router.post("/webhook/razorpay", async (req, res) => {
         return res.json({ status: "refund_noted", reason: "Refund recorded but no attributed affiliate sale found" });
       }
 
-      // Calculate clawback
-      const ratio = sale.amount_paid > 0 ? Math.min(1.0, refundAmountInr / sale.amount_paid) : 0;
-      const clawback = parseFloat((sale.commission_amount * ratio).toFixed(2));
+      // Prevent duplicate refund webhook processing for the same refund
+      if (sale.status === "refunded" && sale.razorpay_refund_id === refundId && Number(sale.commission_clawback || 0) > 0) {
+        return res.json({ status: "duplicate_refund", clawback: sale.commission_clawback });
+      }
+
+      const saleAmountPaid = Number(sale.amount_paid || 0);
+      const refundAmountPaise = refundEntity.amount || paymentEntity.amount_refunded || Math.round(saleAmountPaid * 100);
+      const refundAmountInr = Math.round((refundAmountPaise / 100.0) * 100) / 100;
+
+      // Calculate exact proportional clawback
+      const ratio = saleAmountPaid > 0 ? Math.min(1.0, refundAmountInr / saleAmountPaid) : 1.0;
+      const clawback = Math.round(Number(sale.commission_amount || 0) * ratio * 100) / 100;
       const notes = `Refund processed: ${refundId} - ₹${refundAmountInr}. Commission clawback: ₹${clawback}.`;
 
       await query(
@@ -1055,18 +1135,21 @@ router.get("/admin/list", requireAuth, requireAdmin, async (req, res) => {
       const adLogs = await queryMany(`
         SELECT user_id,
                COUNT(*) FILTER (WHERE event_type = 'REQUEST')::int as requests,
-               COUNT(*) FILTER (WHERE event_type IN ('IMPRESSION', 'COMPLETED') OR status = 'DELIVERED')::int as delivered,
-               COUNT(*) FILTER (WHERE event_type = 'FAILED' OR status = 'FAILED')::int as failed
+               COUNT(*) FILTER (WHERE event_type = 'IMPRESSION')::int as delivered,
+               COUNT(*) FILTER (WHERE event_type = 'FAILED')::int as failed
         FROM ad_analytics_logs
         WHERE user_id IS NOT NULL
         GROUP BY user_id
       `);
       adLogs.forEach(ad => {
         if (ad.user_id) {
+          const del = ad.delivered || 0;
+          const fail = ad.failed || 0;
+          const reqCount = Math.max(ad.requests || 0, del);
           adStatsMap[ad.user_id] = {
-            requests: ad.requests || 0,
-            delivered: ad.delivered || 0,
-            failed: ad.failed || 0
+            requests: reqCount,
+            delivered: del,
+            failed: fail
           };
         }
       });
@@ -1076,8 +1159,8 @@ router.get("/admin/list", requireAuth, requireAdmin, async (req, res) => {
         SELECT user_id,
                (created_at AT TIME ZONE 'Asia/Kolkata')::date::text as log_date,
                COUNT(*) FILTER (WHERE event_type = 'REQUEST')::int as requests,
-               COUNT(*) FILTER (WHERE event_type IN ('IMPRESSION', 'COMPLETED') OR status = 'DELIVERED')::int as delivered,
-               COUNT(*) FILTER (WHERE event_type = 'FAILED' OR status = 'FAILED')::int as failed
+               COUNT(*) FILTER (WHERE event_type = 'IMPRESSION')::int as delivered,
+               COUNT(*) FILTER (WHERE event_type = 'FAILED')::int as failed
         FROM ad_analytics_logs
         WHERE user_id IS NOT NULL
         GROUP BY user_id, (created_at AT TIME ZONE 'Asia/Kolkata')::date
@@ -1085,15 +1168,18 @@ router.get("/admin/list", requireAuth, requireAdmin, async (req, res) => {
       dailyLogs.forEach(d => {
         if (d.user_id && d.log_date) {
           if (!dailyAdStatsMap[d.user_id]) dailyAdStatsMap[d.user_id] = {};
+          const del = d.delivered || 0;
+          const fail = d.failed || 0;
+          const reqCount = Math.max(d.requests || 0, del);
           dailyAdStatsMap[d.user_id][d.log_date] = {
-            requests: d.requests || 0,
-            delivered: d.delivered || 0,
-            failed: d.failed || 0
+            requests: reqCount,
+            delivered: del,
+            failed: fail
           };
         }
       });
 
-      // Also merge historical completed ads from old rewarded_ad_logs table
+      // Only merge legacy rewarded_ad_logs for users who have NO ad_analytics_logs rows (prevents double-counting)
       const oldLogs = await queryMany(`
         SELECT user_id, COUNT(*)::int as count
         FROM rewarded_ad_logs
@@ -1101,19 +1187,12 @@ router.get("/admin/list", requireAuth, requireAdmin, async (req, res) => {
         GROUP BY user_id
       `);
       oldLogs.forEach(old => {
-        if (old.user_id) {
-          if (!adStatsMap[old.user_id]) {
-            adStatsMap[old.user_id] = { requests: old.count, delivered: old.count, failed: 0 };
-          } else {
-            adStatsMap[old.user_id].delivered += old.count;
-            if (adStatsMap[old.user_id].requests < adStatsMap[old.user_id].delivered) {
-              adStatsMap[old.user_id].requests = adStatsMap[old.user_id].delivered;
-            }
-          }
+        if (old.user_id && !adStatsMap[old.user_id]) {
+          adStatsMap[old.user_id] = { requests: old.count, delivered: old.count, failed: 0 };
         }
       });
 
-      // Old historical logs daily breakdown
+      // Legacy daily breakdown only when no modern analytics row exists for that user+date
       const oldDaily = await queryMany(`
         SELECT user_id, (created_at AT TIME ZONE 'Asia/Kolkata')::date::text as log_date, COUNT(*)::int as count
         FROM rewarded_ad_logs
@@ -1125,11 +1204,6 @@ router.get("/admin/list", requireAuth, requireAdmin, async (req, res) => {
           if (!dailyAdStatsMap[od.user_id]) dailyAdStatsMap[od.user_id] = {};
           if (!dailyAdStatsMap[od.user_id][od.log_date]) {
             dailyAdStatsMap[od.user_id][od.log_date] = { requests: od.count, delivered: od.count, failed: 0 };
-          } else {
-            dailyAdStatsMap[od.user_id][od.log_date].delivered += od.count;
-            if (dailyAdStatsMap[od.user_id][od.log_date].requests < dailyAdStatsMap[od.user_id][od.log_date].delivered) {
-              dailyAdStatsMap[od.user_id][od.log_date].requests = dailyAdStatsMap[od.user_id][od.log_date].delivered;
-            }
           }
         }
       });
@@ -1585,37 +1659,31 @@ router.get("/admin/ad-analytics", requireAuth, requireAdmin, async (req, res) =>
 
     const summaryWhere = summaryConditions.length > 0 ? "WHERE " + summaryConditions.join(" AND ") : "";
 
-    // 1. System Overall Summary (combining ad_analytics_logs with historical rewarded_ad_logs)
+    // 1. System Overall Summary (strictly counting 1 IMPRESSION = 1 Watched Ad, no sub-event inflation)
     const overallQuery = `
       SELECT 
-        COUNT(*)::int as total_events,
+        COUNT(*) FILTER (WHERE event_type IN ('REQUEST', 'IMPRESSION', 'FAILED'))::int as total_events,
         COUNT(*) FILTER (WHERE event_type = 'REQUEST')::int as total_requests,
-        COUNT(*) FILTER (WHERE event_type IN ('IMPRESSION', 'COMPLETED') OR status = 'DELIVERED')::int as total_delivered,
-        COUNT(*) FILTER (WHERE event_type = 'FAILED' OR status = 'FAILED')::int as total_failed,
-        COUNT(*) FILTER (WHERE ad_type = 'rewarded')::int as rewarded_count,
-        COUNT(*) FILTER (WHERE ad_type = 'interstitial')::int as interstitial_count,
-        COUNT(*) FILTER (WHERE ad_type = 'native')::int as native_count,
-        COUNT(*) FILTER (WHERE ad_type = 'banner')::int as banner_count,
-        COUNT(*) FILTER (WHERE placement ILIKE '%call%' OR (COALESCE(placement, 'general') = 'general' AND ad_type = 'interstitial'))::int as call_ads_count,
-        COUNT(*) FILTER (WHERE placement ILIKE '%resume%' OR placement ILIKE '%start%')::int as app_start_ads_count,
-        COUNT(*) FILTER (WHERE placement ILIKE '%connecting%' OR (COALESCE(placement, 'general') = 'general' AND ad_type = 'native'))::int as connecting_ads_count
+        COUNT(*) FILTER (WHERE event_type = 'IMPRESSION')::int as total_delivered,
+        COUNT(*) FILTER (WHERE event_type = 'FAILED')::int as total_failed,
+        COUNT(*) FILTER (WHERE event_type = 'IMPRESSION' AND ad_type = 'rewarded')::int as rewarded_count,
+        COUNT(*) FILTER (WHERE event_type = 'IMPRESSION' AND ad_type = 'interstitial')::int as interstitial_count,
+        COUNT(*) FILTER (WHERE event_type = 'IMPRESSION' AND ad_type = 'native')::int as native_count,
+        COUNT(*) FILTER (WHERE event_type = 'IMPRESSION' AND ad_type = 'banner')::int as banner_count,
+        COUNT(*) FILTER (WHERE event_type = 'IMPRESSION' AND (placement ILIKE '%call%' OR (COALESCE(placement, 'general') = 'general' AND ad_type = 'interstitial')))::int as call_ads_count,
+        COUNT(*) FILTER (WHERE event_type = 'IMPRESSION' AND (placement ILIKE '%resume%' OR placement ILIKE '%start%'))::int as app_start_ads_count,
+        COUNT(*) FILTER (WHERE event_type = 'IMPRESSION' AND (placement ILIKE '%connecting%' OR (COALESCE(placement, 'general') = 'general' AND ad_type = 'native')))::int as connecting_ads_count
       FROM ad_analytics_logs
       ${summaryWhere}
     `;
     const overallRes = await queryOne(overallQuery, summaryParams);
-    
-    // Count historical rewarded ad completions
-    const oldQuery = `SELECT COUNT(*)::int as old_count FROM rewarded_ad_logs ${summaryWhere}`;
-    const oldRes = await queryOne(oldQuery, summaryParams);
-    const oldCount = oldRes?.old_count || 0;
 
-    let delivered = (overallRes?.total_delivered || 0) + oldCount;
-    let requests = (overallRes?.total_requests || 0);
-    if (requests < delivered) requests = delivered;
+    let delivered = overallRes?.total_delivered || 0;
+    let requests = Math.max(overallRes?.total_requests || 0, delivered);
     const failed = overallRes?.total_failed || 0;
     const fillRate = requests > 0 ? parseFloat(((delivered / requests) * 100).toFixed(1)) : (delivered > 0 ? 100 : 0);
 
-    // 2. Recent Ad Logs (combining new ad_analytics_logs with historical rewarded_ad_logs)
+    // 2. Recent Ad Logs (only clean primary lifecycle events: IMPRESSION, FAILED, REQUEST — no duplicate sub-events)
     let logsQuery = `
       SELECT l.id, l.user_id, l.event_type, l.ad_type, l.ad_network, l.status, l.error_code, l.error_message, l.platform, 
              COALESCE(
@@ -1630,12 +1698,7 @@ router.get("/admin/ad-analytics", requireAuth, requireAdmin, async (req, res) =>
              l.created_at, u.name as user_name, u.email as user_email, COALESCE(NULLIF(u.country, ''), 'India') as user_country
       FROM ad_analytics_logs l
       LEFT JOIN users u ON l.user_id = u.id
-
-      UNION ALL
-
-      SELECT r.id, r.user_id, 'COMPLETED' as event_type, 'rewarded' as ad_type, 'admob' as ad_network, 'DELIVERED' as status, '' as error_code, '' as error_message, 'android' as platform, 'legacy_rewarded' as placement, r.created_at, u.name as user_name, u.email as user_email, COALESCE(NULLIF(u.country, ''), 'India') as user_country
-      FROM rewarded_ad_logs r
-      LEFT JOIN users u ON r.user_id = u.id
+      WHERE l.event_type IN ('IMPRESSION', 'FAILED', 'REQUEST')
     `;
 
     const logParams = [];
