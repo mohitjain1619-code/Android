@@ -23,23 +23,23 @@ function compressStoryMedia(filePath, type) {
 
     const args = type === "VIDEO"
       ? [
-          "-y", "-v", "error", "-i", filePath,
-          "-vf", "scale='min(720,iw)':-2",
-          "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
-          "-movflags", "+faststart",
-          "-c:a", "aac", "-b:a", "96k",
-          outPath,
-        ]
+        "-y", "-v", "error", "-i", filePath,
+        "-vf", "scale='min(720,iw)':-2",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "27",
+        "-movflags", "+faststart",
+        "-c:a", "aac", "-b:a", "96k",
+        outPath,
+      ]
       : [
-          "-y", "-v", "error", "-i", filePath,
-          "-vf", "scale='min(1080,iw)':-2",
-          "-q:v", "4",
-          outPath,
-        ];
+        "-y", "-v", "error", "-i", filePath,
+        "-vf", "scale='min(1080,iw)':-2",
+        "-q:v", "4",
+        outPath,
+      ];
 
     execFile("ffmpeg", args, { timeout: 45000 }, (err) => {
       if (err || !fs.existsSync(outPath)) {
-        try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch (_) {}
+        try { if (fs.existsSync(outPath)) fs.unlinkSync(outPath); } catch (_) { }
         return resolve(path.basename(filePath));
       }
       try {
@@ -50,7 +50,7 @@ function compressStoryMedia(filePath, type) {
           return resolve(path.basename(outPath));
         }
         fs.unlinkSync(outPath);
-      } catch (_) {}
+      } catch (_) { }
       resolve(path.basename(filePath));
     });
   });
@@ -116,7 +116,7 @@ router.get("/active", async (req, res) => {
       if (cached) {
         baseRows = JSON.parse(cached);
       }
-    } catch (_) {}
+    } catch (_) { }
 
     if (!baseRows) {
       baseRows = await queryMany(
@@ -132,7 +132,7 @@ router.get("/active", async (req, res) => {
       );
       try {
         await redisModule.redis.set(ACTIVE_STORIES_CACHE_KEY, JSON.stringify(baseRows), "EX", 30);
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // 2. Fetch which stories this user has already viewed (tiny indexed lookup)
@@ -150,14 +150,14 @@ router.get("/active", async (req, res) => {
 
     const grouped = {};
     for (const r of baseRows) {
-      // Validate local media existence if type is IMAGE or VIDEO
+      // Validate local media existence if type is IMAGE or VIDEO.
       if ((r.type === "IMAGE" || r.type === "VIDEO") && r.media_url) {
         let cleanMedia = r.media_url.replace(/^\/+/, "");
         if (cleanMedia.startsWith("uploads/")) {
           const diskPath = path.join(__dirname, "../../", cleanMedia);
           if (!fs.existsSync(diskPath)) {
-            query("DELETE FROM stories WHERE id = $1", [r.id]).catch(() => {});
-            try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) {}
+            query("DELETE FROM stories WHERE id = $1", [r.id]).catch(() => { });
+            try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) { }
             continue;
           }
         }
@@ -223,7 +223,7 @@ router.post("/:id/view", async (req, res) => {
     );
 
     if (insertRes && insertRes.rowCount > 0) {
-      try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) {}
+      try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) { }
       const io = req.app.get("io");
       if (io) {
         io.emit("story-viewed", { storyId, viewerId });
@@ -300,7 +300,7 @@ router.post("/upload", upload.single("media"), async (req, res) => {
       [req.user.userId, type, mediaUrl, textContent || "", textColor || "#FFFFFF", bgGradient || ""]
     );
 
-    try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) {}
+    try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) { }
 
     const io = req.app.get("io");
     if (io) {
@@ -337,7 +337,7 @@ router.delete("/:id", async (req, res) => {
     }
 
     await query("DELETE FROM stories WHERE id = $1", [req.params.id]);
-    try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) {}
+    try { await redisModule.redis.del(ACTIVE_STORIES_CACHE_KEY); } catch (_) { }
 
     const io = req.app.get("io");
     if (io) {
