@@ -70,6 +70,64 @@ const router = express.Router();
     `);
     console.log("✅ Added other_url schema updates for adult creator profiles");
 
+    // Ensure all core affiliate tracking tables exist on fresh PostgreSQL databases
+    await query(`
+      CREATE TABLE IF NOT EXISTS affiliate_clicks (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        affiliate_id UUID NOT NULL REFERENCES affiliates(id) ON DELETE CASCADE,
+        ip_hash TEXT NOT NULL,
+        user_agent TEXT,
+        referrer TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_affiliate_clicks_aff_ip ON affiliate_clicks(affiliate_id, ip_hash, created_at);
+      CREATE INDEX IF NOT EXISTS idx_affiliate_clicks_aff_created ON affiliate_clicks(affiliate_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS affiliate_signups (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        affiliate_id UUID NOT NULL REFERENCES affiliates(id) ON DELETE CASCADE,
+        referred_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE UNIQUE,
+        ref_code_used TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_affiliate_signups_aff ON affiliate_signups(affiliate_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS affiliate_sales (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        affiliate_id UUID NOT NULL REFERENCES affiliates(id) ON DELETE CASCADE,
+        referred_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+        razorpay_payment_id TEXT UNIQUE NOT NULL,
+        razorpay_order_id TEXT,
+        plan_purchased TEXT,
+        amount_paid DOUBLE PRECISION NOT NULL DEFAULT 0,
+        commission_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+        commission_rate DOUBLE PRECISION NOT NULL DEFAULT 0.25,
+        cookie_ref TEXT,
+        status TEXT NOT NULL DEFAULT 'confirmed',
+        razorpay_refund_id TEXT,
+        refunded_amount DOUBLE PRECISION DEFAULT 0,
+        commission_clawback DOUBLE PRECISION DEFAULT 0,
+        refunded_at TIMESTAMPTZ,
+        refund_notes TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_affiliate_sales_aff ON affiliate_sales(affiliate_id, status, created_at);
+      CREATE INDEX IF NOT EXISTS idx_affiliate_sales_user ON affiliate_sales(referred_user_id);
+
+      CREATE TABLE IF NOT EXISTS affiliate_payouts (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        affiliate_id UUID NOT NULL REFERENCES affiliates(id) ON DELETE CASCADE,
+        amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+        method TEXT NOT NULL DEFAULT 'upi',
+        status TEXT NOT NULL DEFAULT 'completed',
+        transaction_ref TEXT,
+        notes TEXT,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_affiliate_payouts_aff ON affiliate_payouts(affiliate_id, status);
+    `);
+    console.log("✅ Database schema migrated for affiliate_clicks, affiliate_signups, affiliate_sales, affiliate_payouts");
+
     // Create call_logs table for call minutes analytics
     await query(`
       CREATE TABLE IF NOT EXISTS call_logs (

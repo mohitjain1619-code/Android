@@ -1,6 +1,9 @@
+const fs = require("fs");
+const path = require("path");
 const http = require("http");
 const https = require("https");
 const { query, queryOne, queryMany } = require("../config/database");
+const redisModule = require("../config/redis");
 const NotificationService = require("./notificationService");
 
 /**
@@ -4327,262 +4330,270 @@ RULES:
 }
 
 /**
- * Main Level 4 Worker: Scans offline users & dispatches scheduled hooks
+ * Map user's country to an IANA timezone so synchronized call waves ring at
+ * the exact local time (8:00 PM & 11:30 PM) for every country.
+ */
+function getCountryTimeZone(country) {
+  const c = String(country || "").trim().toLowerCase();
+  if (!c || c === "india" || c === "in") return "Asia/Kolkata";
+  if (c.includes("pakistan") || c === "pk") return "Asia/Karachi";
+  if (c.includes("bangladesh") || c === "bd") return "Asia/Dhaka";
+  if (c.includes("nepal") || c === "np") return "Asia/Kathmandu";
+  if (c.includes("sri lanka") || c === "lk") return "Asia/Colombo";
+  if (c.includes("uae") || c.includes("united arab emirates") || c === "ae") return "Asia/Dubai";
+  if (c.includes("saudi") || c === "sa" || c.includes("iraq") || c === "iq" || c.includes("kuwait") || c.includes("qatar") || c.includes("bahrain")) return "Asia/Riyadh";
+  if (c.includes("united states") || c === "usa" || c === "us") return "America/New_York";
+  if (c.includes("canada") || c === "ca") return "America/Toronto";
+  if (c.includes("united kingdom") || c === "uk" || c === "gb") return "Europe/London";
+  if (c.includes("australia") || c === "au") return "Australia/Sydney";
+  if (c.includes("germany") || c === "de" || c.includes("france") || c === "fr" || c.includes("italy") || c === "it" || c.includes("spain") || c === "es" || c.includes("netherlands") || c === "nl") return "Europe/Berlin";
+  if (c.includes("russia") || c === "ru") return "Europe/Moscow";
+  if (c.includes("turkey") || c === "tr") return "Europe/Istanbul";
+  if (c.includes("georgia") || c === "ge" || c.includes("armenia") || c === "am" || c.includes("azerbaijan") || c === "az") return "Asia/Tbilisi";
+  if (c.includes("kazakhstan") || c === "kz") return "Asia/Almaty";
+  if (c.includes("brazil") || c === "br") return "America/Sao_Paulo";
+  if (c.includes("mexico") || c === "mx") return "America/Mexico_City";
+  if (c.includes("indonesia") || c === "id") return "Asia/Jakarta";
+  if (c.includes("philippines") || c === "ph") return "Asia/Manila";
+  if (c.includes("thailand") || c === "th" || c.includes("vietnam") || c === "vn") return "Asia/Bangkok";
+  if (c.includes("singapore") || c === "sg" || c.includes("malaysia") || c === "my") return "Asia/Singapore";
+  if (c.includes("japan") || c === "jp") return "Asia/Tokyo";
+  if (c.includes("korea") || c === "kr") return "Asia/Seoul";
+  if (c.includes("nigeria") || c === "ng") return "Africa/Lagos";
+  if (c.includes("egypt") || c === "eg") return "Africa/Cairo";
+  if (c.includes("south africa") || c === "za") return "Africa/Johannesburg";
+  return "Asia/Kolkata";
+}
+
+function getLocalClockForCountry(country, nowDate = new Date()) {
+  const tz = getCountryTimeZone(country);
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(nowDate);
+    const map = {};
+    for (const p of parts) map[p.type] = p.value;
+    const hour = parseInt(map.hour, 10) % 24;
+    const minute = parseInt(map.minute, 10);
+    const localDate = `${map.year}-${map.month}-${map.day}`;
+    return { tz, hour, minute, localDate };
+  } catch (e) {
+    const istMs = nowDate.getTime() + 330 * 60 * 1000;
+    const d = new Date(istMs);
+    return {
+      tz: "Asia/Kolkata",
+      hour: d.getUTCHours(),
+      minute: d.getUTCMinutes(),
+      localDate: d.toISOString().split("T")[0],
+    };
+  }
+}
+
+const SYNC_CALL_CAPTIONS = [
+  "free ho kya? vc karein",
+  "hey, video call?",
+  "aao vc pe thodi der",
+  "bore ho rha hu, call uthao",
+  "quick video call?",
+];
+
+/**
+ * Main Level 4 Worker: Synchronized Country-Based Bot Video Call Waves
+ * Fires ONLY at 3 exact slots per user (no morning/daytime spam):
+ *   1. 1 hour after signup (any time of day, once per user)
+ *   2. 8:00 PM local time of user's country (20:00–20:14)
+ *   3. 11:30 PM local time of user's country (23:30–23:44)
  */
 async function runLevel4RetentionWorker(appIo = null, appRedis = null) {
   try {
-    const io = appIo || global.__io;
-    const redisModule = appRedis || global.__redisModule;
+    const activeRedis = appRedis || global.__redisModule || redisModule;
 
-    // Find users who have an FCM token, are not bots, and have been offline for at least 2 hours
+    // Cross-worker Redis lock so only 1 PM2 worker runs this 5-min tick
+    if (activeRedis && activeRedis.redis) {
+      const lockAcquired = await activeRedis.redis.set("camverz:level4_retention_lock", "1", "NX", "EX", 240);
+      if (!lockAcquired) return;
+    }
+
+    // Fetch real users with FCM token (offline >= 15 mins OR signed up >= 60 mins ago)
     const candidateUsers = await queryMany(
-      `SELECT u.id, u.name, u.gender, u.sex_preference, u.city, u.country, u.fcm_token, u.last_active_at
+      `SELECT u.id, u.name, u.gender, u.sex_preference, u.city, u.country, u.fcm_token, u.last_active_at, u.created_at
        FROM users u
        WHERE u.is_bot = false
          AND u.fcm_token IS NOT NULL
          AND u.fcm_token != ''
-         AND u.last_active_at <= NOW() - INTERVAL '2 hours'
-       ORDER BY u.last_active_at DESC
-       LIMIT 50`
+         AND (
+           u.last_active_at <= NOW() - INTERVAL '15 minutes'
+           OR u.created_at <= NOW() - INTERVAL '60 minutes'
+         )
+       ORDER BY u.last_active_at DESC NULLS LAST
+       LIMIT 500`
     );
 
     if (!candidateUsers || candidateUsers.length === 0) return;
 
-    // Current hour in IST (UTC+5:30) for Evening window detection
-    const nowUtc = new Date();
-    const istMinutes = nowUtc.getUTCHours() * 60 + nowUtc.getUTCMinutes() + 330;
-    const istHour = Math.floor(istMinutes / 60) % 24;
-    const isEveningTime = (istHour >= 18 && istHour < 22); // 6:00 PM to 10:00 PM IST
-
+    const nowDate = new Date();
+    const nowMs = nowDate.getTime();
     let staggerMs = 0;
 
     for (const u of candidateUsers) {
       try {
         // 1. Skip if user is actively online right now in Redis
-        if (redisModule && redisModule.isUserOnline) {
-          const isOnline = await redisModule.isUserOnline(u.id);
+        if (activeRedis && activeRedis.isUserOnline) {
+          const isOnline = await activeRedis.isUserOnline(u.id);
           if (isOnline) continue;
         }
 
-        const lastActiveTime = new Date(u.last_active_at).getTime();
-        const hoursOffline = (Date.now() - lastActiveTime) / (1000 * 60 * 60);
+        const { tz, hour: localHour, minute: localMinute, localDate } = getLocalClockForCountry(u.country, nowDate);
+        const createdMs = u.created_at ? new Date(u.created_at).getTime() : 0;
+        const minsSinceSignup = createdMs > 0 ? (nowMs - createdMs) / (1000 * 60) : 99999;
 
-        // Fetch recent retention logs for this user (last 48 hours)
-        const recentLogs = await queryMany(
-          `SELECT hook_type, created_at 
-           FROM user_retention_logs 
-           WHERE user_id = $1 AND created_at >= NOW() - INTERVAL '48 hours' 
-           ORDER BY created_at DESC`,
-          [u.id]
-        );
+        let selectedSlot = null;
+        let dedupRedisKey = null;
+        let dedupTtlSec = 86400;
 
-        const logs = recentLogs || [];
-        const hasHookSentSince = (hookType, sinceTimeMs) => {
-          return logs.some((l) => l.hook_type === hookType && new Date(l.created_at).getTime() >= sinceTimeMs);
-        };
-
-        let selectedHook = null;
-
-        // EVALUATE HOOK 1: 2-Hour Offline DM Hook
-        if (hoursOffline >= 2.0 && hoursOffline <= 6.0) {
-          const alreadySent2h = hasHookSentSince("2h_dm", lastActiveTime) ||
-            hasHookSentSince("2h_dm", Date.now() - 12 * 3600 * 1000);
-          if (!alreadySent2h) {
-            selectedHook = "2h_dm";
+        // SLOT 1: 1 hour after signup (works even in morning — once ever per user)
+        if (minsSinceSignup >= 60 && minsSinceSignup <= 24 * 60) {
+          const already1h = await queryOne(
+            `SELECT 1 FROM user_retention_logs WHERE user_id = $1 AND hook_type = 'signup_1h_call' LIMIT 1`,
+            [u.id]
+          );
+          if (!already1h) {
+            selectedSlot = "signup_1h_call";
+            dedupRedisKey = `camverz:sync_call:${u.id}:signup_1h`;
+            dedupTtlSec = 7 * 86400;
           }
         }
 
-        // EVALUATE HOOK 2: Evening Nearby Views Hook (6 PM - 10 PM IST)
-        if (!selectedHook && isEveningTime && hoursOffline >= 4.0) {
-          const alreadySentEvening = hasHookSentSince("evening_views", Date.now() - 20 * 3600 * 1000);
-          if (!alreadySentEvening) {
-            selectedHook = "evening_views";
-          }
+        // SLOT 2: 8:00 PM local time (20:00 – 20:14) — synchronized per country
+        if (!selectedSlot && localHour === 20 && localMinute < 15) {
+          selectedSlot = "sync_call_2000";
+          dedupRedisKey = `camverz:sync_call:${u.id}:${localDate}:2000`;
+          dedupTtlSec = 24 * 3600;
         }
 
-        // EVALUATE HOOK 3: 24-Hour Next Day Live Room / Call Hook
-        if (!selectedHook && hoursOffline >= 24.0 && hoursOffline <= 50.0) {
-          const alreadySent24h = hasHookSentSince("24h_room", Date.now() - 36 * 3600 * 1000);
-          if (!alreadySent24h) {
-            selectedHook = "24h_room";
-          }
+        // SLOT 3: 11:30 PM local time (23:30 – 23:44) — synchronized per country
+        if (!selectedSlot && localHour === 23 && localMinute >= 30 && localMinute < 45) {
+          selectedSlot = "sync_call_2330";
+          dedupRedisKey = `camverz:sync_call:${u.id}:${localDate}:2330`;
+          dedupTtlSec = 24 * 3600;
         }
 
-        if (!selectedHook) continue;
+        if (!selectedSlot) continue;
 
-        // Stagger execution by 2-5 seconds per notification to keep LLM and FCM traffic smooth
+        // Atomic per-user per-slot dedup in Redis (guarantees max 1 ring per slot)
+        if (activeRedis && activeRedis.redis && dedupRedisKey) {
+          const slotClaimed = await activeRedis.redis.set(dedupRedisKey, "1", "NX", "EX", dedupTtlSec);
+          if (!slotClaimed) continue;
+        }
+
+        // Extra DB dedup guard in case Redis restarted
+        if (selectedSlot !== "signup_1h_call") {
+          const alreadyToday = await queryOne(
+            `SELECT 1 FROM user_retention_logs
+             WHERE user_id = $1 AND hook_type = $2 AND created_at >= NOW() - INTERVAL '20 hours'
+             LIMIT 1`,
+            [u.id, selectedSlot]
+          );
+          if (alreadyToday) continue;
+        }
+
+        // Fast small stagger (100-250ms) so everyone in the same country rings together to create live crowd!
+        const delayMs = staggerMs;
+        staggerMs += randomBetween(100, 250);
+
         setTimeout(async () => {
           try {
-            // Re-check if user came back online during stagger
-            if (redisModule && redisModule.isUserOnline) {
-              const isNowOnline = await redisModule.isUserOnline(u.id);
+            // Re-check if user came online during short stagger
+            if (activeRedis && activeRedis.isUserOnline) {
+              const isNowOnline = await activeRedis.isUserOnline(u.id);
               if (isNowOnline) return;
             }
 
-            if (selectedHook === "2h_dm") {
-              const matchingBots = await getMatchingBots(u.gender, u.sex_preference, 3);
-              if (!matchingBots || matchingBots.length === 0) return;
-              const bot = pickRandom(matchingBots);
+            const matchingBots = await getMatchingBots(u.gender, u.sex_preference, 5);
+            if (!matchingBots || matchingBots.length === 0) return;
+            const bot = pickRandom(matchingBots);
+            const callText = pickRandom(SYNC_CALL_CAPTIONS);
 
-              // Find or create chat in DB
-              const [u1, u2] = [u.id, bot.id].sort();
-              let chat = await queryOne("SELECT * FROM chats WHERE user1_id = $1 AND user2_id = $2", [u1, u2]);
-              if (!chat) {
-                chat = await queryOne("INSERT INTO chats (user1_id, user2_id) VALUES ($1, $2) RETURNING *", [u1, u2]);
+            const cleanBotId = (bot.id || "bot").replace(/[^a-zA-Z0-9]/g, "").substring(0, 8);
+            const roomName = `room_live_${cleanBotId}_${Date.now()}`;
+
+            // Pick a real matching compressed bot video so answering plays live video
+            let botVideoUrl = "";
+            try {
+              const isFemaleBot = (bot.gender || "").toLowerCase().includes("female");
+              const subFolder = isFemaleBot ? "straight_boys" : "gay_straightgirls";
+              const videoDir = path.join(__dirname, "../../uploads/bot_videos", subFolder);
+              if (fs.existsSync(videoDir)) {
+                const files = fs.readdirSync(videoDir).filter(f => f.toLowerCase().endsWith(".mp4"));
+                if (files.length > 0) {
+                  const chosen = files[Math.floor(Math.random() * files.length)];
+                  botVideoUrl = `/uploads/bot_videos/${subFolder}/${encodeURIComponent(chosen)}`;
+                }
               }
-
-              const dmText = await generateAIRetentionDM(bot, u, chat.id);
-              if (!dmText || !dmText.trim()) return;
-
-              await query("UPDATE chats SET user1_deleted = false, user2_deleted = false, last_message_at = NOW() WHERE id = $1", [chat.id]);
-
-              const msg = await queryOne(
-                `INSERT INTO messages (chat_id, sender_id, text, read) VALUES ($1, $2, $3, false) RETURNING *`,
-                [chat.id, bot.id, dmText]
-              );
-
-              // Push notification with deep link to ChatActivity
-              NotificationService.sendToUser(u.id, {
-                title: bot.name,
-                body: dmText,
-                type: "chat",
-                channelId: "camverz_chats",
-                highPriority: true,
-                data: {
-                  type: "chat",
-                  userId: bot.id,
-                  targetUserId: bot.id,
-                  senderId: bot.id,
-                  userName: bot.name,
-                  targetUserName: bot.name,
-                  senderName: bot.name,
-                  userAvatar: bot.avatar || "",
-                  targetUserAvatar: bot.avatar || "",
-                  senderAvatar: bot.avatar || "",
-                  chatId: chat.id,
-                  messageId: msg.id,
-                },
-              });
-
-              await query(
-                `INSERT INTO user_retention_logs (user_id, hook_type, bot_id, title, body) VALUES ($1, '2h_dm', $2, $3, $4)`,
-                [u.id, bot.id, bot.name, dmText]
-              );
-
-              console.log(`🚀 [Level 4 Retention - 2h DM]: Sent to ${u.name || u.id} from ${bot.name} (${bot.gender}): "${dmText}"`);
-
-            } else if (selectedHook === "evening_views") {
-              const matchingBots = await getMatchingBots(u.gender, u.sex_preference, 3);
-              if (!matchingBots || matchingBots.length === 0) return;
-              const bot = pickRandom(matchingBots);
-
-              const eveningText = await generateAIRetentionEveningViews(bot, u);
-              if (!eveningText || !eveningText.trim()) return;
-
-              // Find or create chat in DB
-              const [u1, u2] = [u.id, bot.id].sort();
-              let chat = await queryOne("SELECT * FROM chats WHERE user1_id = $1 AND user2_id = $2", [u1, u2]);
-              if (!chat) {
-                chat = await queryOne("INSERT INTO chats (user1_id, user2_id) VALUES ($1, $2) RETURNING *", [u1, u2]);
-              }
-
-              await query("UPDATE chats SET user1_deleted = false, user2_deleted = false, last_message_at = NOW() WHERE id = $1", [chat.id]);
-
-              const msg = await queryOne(
-                `INSERT INTO messages (chat_id, sender_id, text, read) VALUES ($1, $2, $3, false) RETURNING *`,
-                [chat.id, bot.id, eveningText]
-              );
-
-              // 100% Normal human message push: Title is Bot's Name, Body is authentic text
-              NotificationService.sendToUser(u.id, {
-                title: bot.name,
-                body: eveningText,
-                type: "chat",
-                channelId: "camverz_chats",
-                highPriority: true,
-                data: {
-                  type: "chat",
-                  userId: bot.id,
-                  targetUserId: bot.id,
-                  senderId: bot.id,
-                  userName: bot.name,
-                  targetUserName: bot.name,
-                  senderName: bot.name,
-                  userAvatar: bot.avatar || "",
-                  targetUserAvatar: bot.avatar || "",
-                  senderAvatar: bot.avatar || "",
-                  chatId: chat.id,
-                  messageId: msg.id,
-                },
-              });
-
-              await query(
-                `INSERT INTO user_retention_logs (user_id, hook_type, bot_id, title, body) VALUES ($1, 'evening_views', $2, $3, $4)`,
-                [u.id, bot.id, bot.name, eveningText]
-              );
-
-              console.log(`🌆 [Level 4 Retention - Evening Personal Text]: Sent to ${u.name || u.id} from ${bot.name}: "${eveningText}"`);
-
-            } else if (selectedHook === "24h_room") {
-              const matchingBots = await getMatchingBots(u.gender, u.sex_preference, 3);
-              if (!matchingBots || matchingBots.length === 0) return;
-              const bot = pickRandom(matchingBots);
-
-              const callText = await generateAIRetentionPartyRoom(bot, u);
-              if (!callText || !callText.trim()) return;
-
-              // Insert message in chat as well so user sees the text
-              const [u1, u2] = [u.id, bot.id].sort();
-              let chat = await queryOne("SELECT * FROM chats WHERE user1_id = $1 AND user2_id = $2", [u1, u2]);
-              if (!chat) {
-                chat = await queryOne("INSERT INTO chats (user1_id, user2_id) VALUES ($1, $2) RETURNING *", [u1, u2]);
-              }
-              await query("UPDATE chats SET user1_deleted = false, user2_deleted = false, last_message_at = NOW() WHERE id = $1", [chat.id]);
-              await queryOne(
-                `INSERT INTO messages (chat_id, sender_id, text, read) VALUES ($1, $2, $3, false) RETURNING *`,
-                [chat.id, bot.id, callText]
-              );
-
-              const cleanBotId = (bot.id || "bot").replace(/[^a-zA-Z0-9]/g, "").substring(0, 8);
-              const roomName = `room_live_${cleanBotId}`;
-
-              // Push notification with deep link directly to CallActivity
-              NotificationService.sendToUser(u.id, {
-                title: `${bot.name} 📹`,
-                body: callText,
-                type: "call",
-                channelId: "camverz_calls",
-                highPriority: true,
-                data: {
-                  type: "call",
-                  callerId: bot.id,
-                  targetUserId: bot.id,
-                  peer: bot.id,
-                  callerName: bot.name,
-                  targetUserName: bot.name,
-                  peerName: bot.name,
-                  callerAvatar: bot.avatar || "",
-                  targetUserAvatar: bot.avatar || "",
-                  peerAvatar: bot.avatar || "",
-                  roomName: roomName,
-                  isVideoCall: "true",
-                  isVideo: "true",
-                },
-              });
-
-              await query(
-                `INSERT INTO user_retention_logs (user_id, hook_type, bot_id, title, body) VALUES ($1, '24h_room', $2, $3, $4)`,
-                [u.id, bot.id, bot.name, callText]
-              );
-
-              console.log(`🎥 [Level 4 Retention - 24h Personal Call Invite]: Sent to ${u.name || u.id} for ${bot.name}: "${callText}"`);
+            } catch (vidErr) {
+              console.warn("[Retention Call] Could not pick bot video:", vidErr.message);
             }
-          } catch (execErr) {
-            console.error(`Error delivering retention hook ${selectedHook} to user ${u.id}:`, execErr);
-          }
-        }, staggerMs);
 
-        staggerMs += randomBetween(2000, 5000); // 2 to 5 seconds between users
+            // Register a 60s Redis call session so accept-private-call never rejects as stale
+            try {
+              const sessionPayload = JSON.stringify({
+                callerId: String(bot.id),
+                targetId: String(u.id),
+                room: roomName,
+                isVideo: true,
+                isBotCall: true,
+                botVideoUrl,
+                status: "ringing",
+                createdAt: Date.now(),
+              });
+              await redisModule.redis.set(`camverz:call_session:${bot.id}`, sessionPayload, "EX", 60);
+            } catch (sessErr) {
+              console.warn("[Retention Call] Redis session set failed:", sessErr.message);
+            }
+
+            // Push incoming video call notification
+            NotificationService.sendToUser(u.id, {
+              title: `${bot.name} 📹`,
+              body: callText,
+              type: "call",
+              channelId: "camverz_calls_v2",
+              highPriority: true,
+              data: {
+                type: "call",
+                callerId: String(bot.id),
+                targetUserId: String(bot.id),
+                peer: String(bot.id),
+                callerName: String(bot.name),
+                targetUserName: String(bot.name),
+                peerName: String(bot.name),
+                callerAvatar: String(bot.avatar || ""),
+                targetUserAvatar: String(bot.avatar || ""),
+                peerAvatar: String(bot.avatar || ""),
+                roomName: roomName,
+                isVideoCall: "true",
+                isVideo: "true",
+                isPrivateCall: "true",
+                isBotCall: "true",
+                botVideoUrl: botVideoUrl,
+              },
+            });
+
+            await query(
+              `INSERT INTO user_retention_logs (user_id, hook_type, bot_id, title, body) VALUES ($1, $2, $3, $4, $5)`,
+              [u.id, selectedSlot, bot.id, bot.name, callText]
+            );
+
+            console.log(`🎥 [Sync Retention Call - ${selectedSlot} (${tz})]: Sent to ${u.name || u.id} from ${bot.name}`);
+          } catch (execErr) {
+            console.error(`Error delivering sync retention call ${selectedSlot} to user ${u.id}:`, execErr);
+          }
+        }, delayMs);
       } catch (userErr) {
         console.error("Error evaluating user retention hook:", userErr);
       }
@@ -4592,9 +4603,9 @@ async function runLevel4RetentionWorker(appIo = null, appRedis = null) {
   }
 }
 
-// Run Level 4 worker every 10 minutes (primary worker only to prevent duplicate crons in PM2 cluster)
+// Run Level 4 synchronized call worker every 5 minutes (Redis-locked across workers)
 if (isPrimaryWorker) {
-  setInterval(runLevel4RetentionWorker, 10 * 60 * 1000);
+  setInterval(runLevel4RetentionWorker, 5 * 60 * 1000);
   // Trigger initial scan 30 seconds after server start
   setTimeout(runLevel4RetentionWorker, 30 * 1000);
 }
